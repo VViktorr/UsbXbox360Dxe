@@ -164,6 +164,7 @@ typedef struct {
 
   EFI_EVENT                            TimerEvent;
   EFI_EVENT                            PollingTimer;  // Timer for ASUS Ally polling
+  UINT32 PollCount, ValidCount, BadCount, HardErrors, Changes;
   UINT8                                PollingBuffer[64];  // Buffer for polling data
 
   UINT8                                RepeatKey;

@@ -1610,28 +1610,7 @@ USBKeyboardRecoveryHandler (
   IN    VOID       *Context
   )
 {
-  USB_KB_DEV           *UsbKeyboardDevice;
-  EFI_USB_IO_PROTOCOL  *UsbIo;
-  UINT8                PacketSize;
-
-  UsbKeyboardDevice = (USB_KB_DEV *)Context;
-
-  UsbIo = UsbKeyboardDevice->UsbIo;
-
-  PacketSize = (UINT8)(UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize);
-
-  //
-  // Re-submit Asynchronous Interrupt Transfer for recovery.
-  //
-  UsbIo->UsbAsyncInterruptTransfer (
-           UsbIo,
-           UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
-           TRUE,
-           UsbKeyboardDevice->IntEndpointDescriptor.Interval,
-           PacketSize,
-           KeyboardHandler,
-           UsbKeyboardDevice
-           );
+  // Synchronous polling needs no asynchronous recovery.
 }
 
 /**

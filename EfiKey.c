@@ -24,7 +24,7 @@ PatriotXInput (EFI_USB_IO_PROTOCOL *Io)
       EFI_ERROR (Io->UsbGetInterfaceDescriptor (Io, &I))) {
     return FALSE;
   }
-  LOG_INFO ("Patriot47 candidate %u %02x/%02x/%02x", I.InterfaceNumber,
+  LOG_INFO ("Patriot48 candidate %u %02x/%02x/%02x", I.InterfaceNumber,
             I.InterfaceClass, I.InterfaceSubClass, I.InterfaceProtocol);
   return I.InterfaceNumber == 0 && I.InterfaceClass == 0xFF &&
          I.InterfaceSubClass == 0x5D && I.InterfaceProtocol == 1;
@@ -97,6 +97,111 @@ EFI_DRIVER_BINDING_PROTOCOL  gUsbKeyboardDriverBinding = {
   NULL
 };
 
+
+STATIC EFI_HANDLE mBound;
+STATIC EFI_EVENT mWatch;
+
+STATIC VOID EFIAPI
+WatchReceiver (EFI_EVENT Event, VOID *Context)
+{
+  STATIC UINT32 Tick, Last = 99;
+  STATIC EFI_HANDLE Tried;
+  EFI_HANDLE *List = NULL, Pad = NULL, Drivers[2];
+  EFI_USB_IO_PROTOCOL *Io;
+  EFI_USB_DEVICE_DESCRIPTOR D;
+  EFI_USB_INTERFACE_DESCRIPTOR I;
+  UINTN N = 0, J;
+  UINT32 State = 0;
+  EFI_STATUS S;
+
+  ++Tick;
+  S = gBS->LocateHandleBuffer (ByProtocol, &gEfiUsbIoProtocolGuid, NULL, &N, &List);
+  if (!EFI_ERROR (S)) {
+    for (J = 0; J < N; ++J) {
+      if (EFI_ERROR (gBS->HandleProtocol (List[J], &gEfiUsbIoProtocolGuid, (VOID **)&Io)) ||
+          EFI_ERROR (Io->UsbGetDeviceDescriptor (Io, &D)) || D.IdVendor != 0x2DC8) continue;
+      if (D.IdProduct == 0x6013) State |= 1;
+      if (D.IdProduct != 0x310B) continue;
+      State |= 2;
+      if (!EFI_ERROR (Io->UsbGetInterfaceDescriptor (Io, &I)) &&
+          I.InterfaceNumber == 0 && I.InterfaceClass == 0xff &&
+          I.InterfaceSubClass == 0x5d && I.InterfaceProtocol == 1) {
+        State |= 4;
+        Pad = List[J];
+      }
+    }
+    gBS->FreePool (List);
+  }
+  if (Last != State || Tick == 120) {
+    LOG_INFO ("07 tick=%u scan=%r 6013=%u 310B=%u XInput=%p bound=%p",
+              Tick, S, State & 1, (State >> 1) & 1, Pad, mBound);
+    Last = State;
+  }
+  if (Pad == NULL) Tried = NULL;
+  if (Pad != NULL && !mBound && Pad != Tried) {
+    Tried = Pad;
+    Drivers[0] = gUsbKeyboardDriverBinding.DriverBindingHandle;
+    Drivers[1] = NULL;
+    LOG_INFO ("08 connect 310B %p", Pad);
+    S = gBS->ConnectController (Pad, Drivers, NULL, FALSE);
+    LOG_INFO ("09 connect result=%r bound=%p", S, mBound);
+  }
+  if (Tick >= 120) gBS->SetTimer (Event, TimerCancel, 0);
+}
+
+STATIC VOID
+ArmWatch (VOID)
+{
+  EFI_STATUS S;
+  S = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, WatchReceiver, NULL, &mWatch);
+  if (!EFI_ERROR (S)) {
+    S = gBS->SetTimer (mWatch, TimerPeriodic, 5000000);
+    if (EFI_ERROR (S)) gBS->CloseEvent (mWatch);
+  }
+  LOG_INFO ("06 receiver watch 500ms x120: %r", S);
+}
+
+STATIC VOID EFIAPI
+PatriotPoll (EFI_EVENT Event, VOID *Context)
+{
+  USB_KB_DEV *K = Context;
+  UINT8 *B = K->PollingBuffer;
+  UINTN Len = K->IntEndpointDescriptor.MaxPacketSize & 0x7ff;
+  UINT32 Result = 0;
+  EFI_STATUS S;
+  UINT16 Before;
+  if (++K->PollCount == 1) LOG_INFO ("51 first sync IN ep=%02x bytes=%u timeout=2ms",
+       K->IntEndpointDescriptor.EndpointAddress, (UINT32)Len);
+  S = K->UsbIo->UsbSyncInterruptTransfer (K->UsbIo, K->IntEndpointDescriptor.EndpointAddress,
+                                         B, &Len, 2, &Result);
+  if (K->PollCount == 1 || K->PollCount == 50 || K->PollCount == 500)
+    LOG_INFO ("52 poll=%u status=%r USB=%x len=%u valid=%u invalid=%u",
+              K->PollCount, S, Result, (UINT32)Len, K->ValidCount, K->BadCount);
+  if (S == EFI_TIMEOUT || Result == EFI_USB_ERR_NAK || Result == EFI_USB_ERR_TIMEOUT) {
+    K->HardErrors = 0;
+  } else if (EFI_ERROR (S) || Result != EFI_USB_NOERROR) {
+    if (++K->HardErrors == 1) LOG_WARN ("53 IN error %r USB=%x", S, Result);
+  } else {
+    K->HardErrors = 0;
+    if (Len >= 20 && Len <= sizeof (K->PollingBuffer) && B[0] == 0 && B[1] == 20) {
+      if (++K->ValidCount == 1) LOG_INFO ("54 first state at poll=%u", K->PollCount);
+      Before = K->XboxState.Buttons;
+      KeyboardHandler (B, Len, K, EFI_USB_NOERROR);
+      if (Before != K->XboxState.Buttons && ++K->Changes <= 6)
+        LOG_INFO ("55 buttons=%04x", (UINT32)K->XboxState.Buttons);
+    } else if (++K->BadCount <= 2) {
+      LOG_WARN ("56 ignored len=%u header=%02x %02x", (UINT32)Len,
+                Len ? B[0] : 0, Len > 1 ? B[1] : 0);
+    }
+  }
+  USBKeyboardTimerHandler (Event, Context);
+  if (K->HardErrors >= 5) {
+    LOG_ERROR ("57 polling stopped after five errors");
+  } else if (EFI_ERROR (gBS->SetTimer (Event, TimerRelative, 200000))) {
+    LOG_ERROR ("58 timer rearm failed");
+  }
+}
+
 /**
   Entrypoint of USB Keyboard Driver.
 
@@ -144,8 +249,9 @@ USBKeyboardDriverBindingEntryPoint (
     LOG_INFO ("Driver binding installed successfully");
     LOG_INFO ("05 USB snapshot begin");
     TraceUsbInventory ();
-    LOG_INFO ("06 snapshot finished, returning to loader");
+    LOG_INFO ("06 snapshot finished");
 #endif
+    ArmWatch ();
   }
 
   return Status;
@@ -238,14 +344,12 @@ USBKeyboardDriverBindingStart (
   UINT8                        EndpointNumber;
   EFI_USB_ENDPOINT_DESCRIPTOR  EndpointDescriptor;
   UINT8                        Index;
-  UINT8                        EndpointAddr;
-  UINT8                        PollingInterval;
-  UINTN                        PacketSize;
   BOOLEAN                      Found;
   EFI_TPL                      OldTpl;
 
   Status = gBS->HandleProtocol (Controller, &gEfiUsbIoProtocolGuid, (VOID **)&UsbIo);
   if (EFI_ERROR (Status) || !PatriotXInput (UsbIo)) { return EFI_UNSUPPORTED; }
+  if (mBound != NULL) return EFI_ALREADY_STARTED;
   LOG_INFO ("19 DriverBindingStart called for controller %p", Controller);
 
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
@@ -429,8 +533,8 @@ USBKeyboardDriverBindingStart (
   LOG_INFO ("24 create TimerEvent");
   Status = gBS->CreateEvent (
                   EVT_TIMER | EVT_NOTIFY_SIGNAL,
-                  TPL_NOTIFY,
-                  USBKeyboardTimerHandler,
+                  TPL_CALLBACK,
+                  PatriotPoll,
                   UsbKeyboardDevice,
                   &UsbKeyboardDevice->TimerEvent
                   );
@@ -517,8 +621,13 @@ USBKeyboardDriverBindingStart (
     goto RemoveInput;
   }
 
-  LOG_INFO ("40 arm keyboard timer");
-  Status = gBS->SetTimer (UsbKeyboardDevice->TimerEvent, TimerPeriodic, KEYBOARD_TIMER_INTERVAL);
+  if ((UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize & 0x7ff) < 20 ||
+      (UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize & 0x7ff) > sizeof (UsbKeyboardDevice->PollingBuffer)) {
+    Status = EFI_UNSUPPORTED;
+    goto RemoveInput;
+  }
+  LOG_INFO ("40 arm 20ms single-shot poll");
+  Status = gBS->SetTimer (UsbKeyboardDevice->TimerEvent, TimerRelative, 200000);
   if (EFI_ERROR (Status)) {
     goto RemoveInput;
   }
@@ -529,83 +638,8 @@ USBKeyboardDriverBindingStart (
   UsbKeyboardDevice->SimplePointerInstalled = FALSE;
   LOG_INFO ("41 pointer disabled");
 
-  // Submit Asynchronous Interrupt Transfer to manage this device.
-  //
-  EndpointAddr    = UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress;
-  PollingInterval = UsbKeyboardDevice->IntEndpointDescriptor.Interval;
-  PacketSize      = (UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize & 0x7FF);
-
-  if (UsbKeyboardDevice->DeviceType == DEVICE_TYPE_ASUS_ALLY) {
-    //
-    // The Ally X delivers input only via explicit polling (see
-    // AsusAllyPollingHandler). Submitting an async interrupt transfer on the
-    // same endpoint would leave two concurrent transfers on one endpoint
-    // ring, which the EDK2 XHCI driver does not support and can wedge.
-    //
-    LOG_INFO ("ASUS Ally: skipping async interrupt transfer (device is polled)");
-    Status = EFI_SUCCESS;
-  } else {
-    LOG_INFO ("42 Starting USB async interrupt transfer (EP:0x%02X Interval:%dms PacketSize:%d)",
-              EndpointAddr, PollingInterval, PacketSize);
-
-    Status = UsbIo->UsbAsyncInterruptTransfer (
-                      UsbIo,
-                      EndpointAddr,
-                      TRUE,
-                      PollingInterval,
-                      PacketSize,
-                      KeyboardHandler,
-                      UsbKeyboardDevice
-                      );
-  }
-
-  if (EFI_ERROR (Status)) {
-    LOG_ERROR ("USB async interrupt transfer failed: %r", Status);
-    if (UsbKeyboardDevice->SimplePointerInstalled) {
-      if (EFI_ERROR (gBS->UninstallMultipleProtocolInterfaces (
-          Controller, &gEfiSimplePointerProtocolGuid, &UsbKeyboardDevice->SimplePointer, NULL))) {
-        LOG_ERROR ("Pointer still referenced, retaining context");
-        gBS->RestoreTPL (OldTpl);
-        return Status;
-      }
-    }
-    goto RemoveInput;
-  }
-
-  //
-  // For ASUS Ally, create and start polling timer
-  // (device doesn't send async interrupt data, so we need polling)
-  //
-  if (UsbKeyboardDevice->DeviceType == DEVICE_TYPE_ASUS_ALLY) {
-    Status = gBS->CreateEvent (
-                    EVT_TIMER | EVT_NOTIFY_SIGNAL,
-                    TPL_CALLBACK,
-                    AsusAllyPollingHandler,
-                    UsbKeyboardDevice,
-                    &UsbKeyboardDevice->PollingTimer
-                    );
-    
-    if (!EFI_ERROR (Status)) {
-      // Start periodic timer: 100ms = 100000 * 100ns = 10000000
-      Status = gBS->SetTimer (
-                      UsbKeyboardDevice->PollingTimer,
-                      TimerPeriodic,
-                      1000000  // 100ms in 100ns units
-                      );
-      
-      if (EFI_ERROR (Status)) {
-        LOG_ERROR ("Failed to start polling timer: %r", Status);
-        gBS->CloseEvent (UsbKeyboardDevice->PollingTimer);
-        UsbKeyboardDevice->PollingTimer = NULL;
-      }
-    } else {
-      LOG_ERROR ("Failed to create polling timer: %r", Status);
-      UsbKeyboardDevice->PollingTimer = NULL;
-    }
-  }
-
-  LOG_INFO ("43 input transport setup finished: %r", Status);
-
+  mBound = Controller;
+  LOG_INFO ("42 poll armed");
   UsbKeyboardDevice->ControllerNameTable = NULL;
   AddUnicodeString2 (
     "eng",
@@ -751,36 +785,7 @@ USBKeyboardDriverBindingStop (
     );
 
   //
-  // Stop polling timer if it exists (ASUS Ally)
-  //
-  if (UsbKeyboardDevice->PollingTimer != NULL) {
-    gBS->SetTimer (UsbKeyboardDevice->PollingTimer, TimerCancel, 0);
-    gBS->CloseEvent (UsbKeyboardDevice->PollingTimer);
-    UsbKeyboardDevice->PollingTimer = NULL;
-  }
-
-  //
-  // Delete the Asynchronous Interrupt Transfer from this device
-  //
-  if (UsbKeyboardDevice->DeviceType != DEVICE_TYPE_ASUS_ALLY) {
-    UsbKeyboardDevice->UsbIo->UsbAsyncInterruptTransfer (
-                                UsbKeyboardDevice->UsbIo,
-                                UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
-                                FALSE,
-                                UsbKeyboardDevice->IntEndpointDescriptor.Interval,
-                                0,
-                                NULL,
-                                NULL
-                                );
-  }
-
-  gBS->CloseProtocol (
-         Controller,
-         &gEfiUsbIoProtocolGuid,
-         This->DriverBindingHandle,
-         Controller
-         );
-
+  gBS->SetTimer (UsbKeyboardDevice->TimerEvent, TimerCancel, 0);
   Status = gBS->UninstallMultipleProtocolInterfaces (
                   Controller,
                   &gEfiSimpleTextInProtocolGuid,
@@ -791,6 +796,10 @@ USBKeyboardDriverBindingStop (
                   );
 
   //
+  if (EFI_ERROR (Status)) return Status;
+  mBound = NULL;
+  gBS->CloseProtocol (Controller, &gEfiUsbIoProtocolGuid, This->DriverBindingHandle, Controller);
+  LOG_INFO ("60 stopped %p", Controller);
   // Uninstall Simple Pointer Protocol if it was installed
   //
   if (UsbKeyboardDevice->SimplePointerInstalled) {

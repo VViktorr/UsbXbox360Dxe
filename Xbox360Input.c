@@ -632,78 +632,18 @@ KeyboardHandler (
   )
 {
   USB_KB_DEV           *UsbKeyboardDevice;
-  EFI_USB_IO_PROTOCOL  *UsbIo;
+
   UINT8                *Report;
   UINT16               OldButtons;
   UINT16               NewButtons;
-  UINT32               UsbStatus;
+
   EFI_STATUS           Status;
   UINT8                Xbox360Report[20];  // Converted report buffer
   
   ASSERT (Context != NULL);
 
   UsbKeyboardDevice = (USB_KB_DEV *)Context;
-  UsbIo             = UsbKeyboardDevice->UsbIo;
-
-  //
-  // Analyzes Result and performs corresponding action.
-  //
-  if (Result != EFI_USB_NOERROR) {
-    //
-    // Some errors happen during the process
-    //
-    LOG_WARN ("USB interrupt transfer error: Result=0x%08X", Result);
-    
-    REPORT_STATUS_CODE_WITH_DEVICE_PATH (
-      EFI_ERROR_CODE | EFI_ERROR_MINOR,
-      (EFI_PERIPHERAL_KEYBOARD | EFI_P_EC_INPUT_ERROR),
-      UsbKeyboardDevice->DevicePath
-      );
-
-    //
-    // Stop the repeat key generation if any
-    //
-    UsbKeyboardDevice->RepeatKey = 0;
-
-    gBS->SetTimer (
-           UsbKeyboardDevice->RepeatTimer,
-           TimerCancel,
-           USBKBD_REPEAT_RATE
-           );
-
-    if ((Result & EFI_USB_ERR_STALL) == EFI_USB_ERR_STALL) {
-      UsbClearEndpointHalt (
-        UsbIo,
-        UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
-        &UsbStatus
-        );
-    }
-
-    //
-    // Delete & Submit this interrupt again
-    // Handler of DelayedRecoveryEvent triggered by timer will re-submit the interrupt.
-    //
-    UsbIo->UsbAsyncInterruptTransfer (
-             UsbIo,
-             UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
-             FALSE,
-             0,
-             0,
-             NULL,
-             NULL
-             );
-    //
-    // EFI_USB_INTERRUPT_DELAY is defined in USB standard for error handling.
-    //
-    gBS->SetTimer (
-           UsbKeyboardDevice->DelayedRecoveryEvent,
-           TimerRelative,
-           EFI_USB_INTERRUPT_DELAY
-           );
-
-    return EFI_DEVICE_ERROR;
-  }
-
+  if (Result != EFI_USB_NOERROR) return EFI_DEVICE_ERROR;
   if (Data == NULL) {
     LOG_WARN ("KeyboardHandler: Data is NULL");
     return EFI_SUCCESS;
