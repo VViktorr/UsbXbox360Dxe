@@ -11,6 +11,8 @@
 
 #include "Xbox360Log.h"
 
+#if XBOX360_LOG_ENABLED
+
 //
 // Module-level global variables
 //
@@ -18,6 +20,30 @@ STATIC UINT32     mLogSequence = 0;
 STATIC BOOLEAN    mLogInitialized = FALSE;
 STATIC CHAR16     mCurrentLogFileName[64];       // Cache current log file name
 STATIC EFI_HANDLE mDriverImageHandle = NULL;    // Driver's own image handle for locating ESP
+
+//
+// Deferred log queue. Messages logged above TPL_CALLBACK must not touch the
+// file system (the FAT driver's locks live at TPL_CALLBACK), but dropping
+// them silently makes the USB interrupt path -- where all input diagnosis
+// happens -- invisible in field logs (rEFInd_GUI issue #23). Producers at
+// high TPL enqueue the formatted message here; a periodic TPL_CALLBACK timer
+// drains the queue to disk. Head/tail are free-running counters (slot =
+// counter % DEFERRED_LOG_SLOTS); all queue state is only touched under a
+// TPL_HIGH_LEVEL guard.
+//
+#define DEFERRED_LOG_SLOTS     32
+#define DEFERRED_LOG_MSG_SIZE  384
+
+typedef struct {
+  UINT8  Level;
+  CHAR8  Message[DEFERRED_LOG_MSG_SIZE];
+} DEFERRED_LOG_ENTRY;
+
+STATIC DEFERRED_LOG_ENTRY  mDeferredQueue[DEFERRED_LOG_SLOTS];
+STATIC UINTN               mDeferredHead = 0;       // next slot to fill
+STATIC UINTN               mDeferredTail = 0;       // next slot to drain
+STATIC UINT32              mDeferredDropped = 0;    // messages lost to a full queue
+STATIC EFI_EVENT           mDeferredFlushTimer = NULL;
 
 /**
   Get current time as EFI_TIME structure.
@@ -388,45 +414,128 @@ CheckLogRotation (
 }
 
 /**
-  Write a formatted log entry to the daily log file.
+  Write one formatted log entry to the daily log file under \EFI\Xbox360
+  on the given volume.
+
+  @param  Root         Opened root directory of the volume (not closed here).
+  @param  LogFileName  Daily log file name.
+  @param  LogBuffer    Formatted log entry (ASCII, NUL-terminated).
+  @param  TimeStr      Timestamp string used for the session separator.
+
+  @retval TRUE   Entry written to this volume.
+  @retval FALSE  This volume did not accept the log entry.
+**/
+STATIC
+BOOLEAN
+WriteLogEntryToRoot (
+  IN EFI_FILE_PROTOCOL  *Root,
+  IN CHAR16             *LogFileName,
+  IN CHAR8              *LogBuffer,
+  IN CHAR8              *TimeStr
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *XboxDir;
+  EFI_FILE_PROTOCOL  *LogFile;
+  EFI_FILE_INFO      *FileInfo;
+  UINTN              FileInfoSize;
+  UINTN              BufferSize;
+  CHAR16             LogFilePath[128];
+
+  // Ensure Xbox360 directory exists
+  Status = Root->Open (
+                   Root,
+                   &XboxDir,
+                   L"\\EFI\\Xbox360",
+                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                   EFI_FILE_DIRECTORY
+                   );
+  if (!EFI_ERROR (Status)) {
+    XboxDir->Close (XboxDir);
+  }
+
+  // Check if log rotation needed (only check once per session)
+  if (!mLogInitialized) {
+    CheckLogRotation (Root, LogFileName);
+    CopyMem (mCurrentLogFileName, LogFileName, sizeof (mCurrentLogFileName));
+  }
+
+  // Open/create log file
+  UnicodeSPrint (LogFilePath, sizeof (LogFilePath), L"\\EFI\\Xbox360\\%S", LogFileName);
+
+  Status = Root->Open (
+                   Root,
+                   &LogFile,
+                   LogFilePath,
+                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                   0
+                   );
+  if (EFI_ERROR (Status)) {
+    return FALSE;
+  }
+
+  // Seek to end for append
+  FileInfoSize = SIZE_OF_EFI_FILE_INFO + 256;
+  FileInfo = AllocateZeroPool (FileInfoSize);
+  if (FileInfo != NULL) {
+    Status = LogFile->GetInfo (LogFile, &gEfiFileInfoGuid, &FileInfoSize, FileInfo);
+    if (!EFI_ERROR (Status)) {
+      LogFile->SetPosition (LogFile, FileInfo->FileSize);
+    }
+    FreePool (FileInfo);
+  }
+
+  // On first log of this session, add separator
+  if (!mLogInitialized) {
+    CHAR8  Separator[128];
+    UINTN  SepSize;
+
+    AsciiSPrint (
+      Separator,
+      sizeof (Separator),
+      "\n========== Driver Loaded: %a (driver v%a, DEBUG build) ==========\n",
+      TimeStr,
+      XBOX360_DRIVER_VERSION
+      );
+    SepSize = AsciiStrLen (Separator);
+    LogFile->Write (LogFile, &SepSize, Separator);
+    mLogInitialized = TRUE;
+  }
+
+  // Write log entry
+  BufferSize = AsciiStrLen (LogBuffer);
+  LogFile->Write (LogFile, &BufferSize, LogBuffer);
+  LogFile->Flush (LogFile);
+  LogFile->Close (LogFile);
+
+  return TRUE;
+}
+
+/**
+  Write one already-formatted log message to the daily log file.
+  Performs file I/O: must be called at TPL_CALLBACK or below.
 
   @param  Level    Log level (INFO/WARN/ERROR)
-  @param  Format   Printf-style format string (ASCII)
-  @param  ...      Variable arguments
+  @param  Message  Formatted message text (ASCII, NUL-terminated)
 
   @retval None
 **/
+STATIC
 VOID
-EFIAPI
-Xbox360Log (
+LogWriteMessage (
   IN UINT8        Level,
-  IN CONST CHAR8  *Format,
-  ...
+  IN CONST CHAR8  *Message
   )
 {
   EFI_STATUS                       Status;
-  UINTN                            HandleCount;
-  EFI_HANDLE                       *HandleBuffer = NULL;
-  UINTN                            Index;
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
   EFI_FILE_PROTOCOL                *Root;
-  EFI_FILE_PROTOCOL                *LogFile;
   CHAR8                            LogBuffer[512];
-  CHAR8                            MessageBuffer[384];
   CHAR8                            TimeStr[20];
-  UINTN                            BufferSize;
-  VA_LIST                          Args;
   CONST CHAR8                      *LevelStr;
   EFI_TIME                         Time;
-  UINT64                           FileSize;
-  EFI_FILE_INFO                    *FileInfo;
-  UINTN                            FileInfoSize;
   CHAR16                           LogFileName[64];
-  CHAR16                           LogFilePath[128];
-
-#if !XBOX360_LOG_ENABLED
-  return;
-#endif
+  BOOLEAN                          Written;
 
   // Increment sequence
   mLogSequence++;
@@ -434,11 +543,6 @@ Xbox360Log (
   // Get current time
   GetCurrentTime (&Time);
   FormatTimeString (&Time, TimeStr, sizeof(TimeStr));
-
-  // Format message
-  VA_START (Args, Format);
-  AsciiVSPrint (MessageBuffer, sizeof(MessageBuffer), Format, Args);
-  VA_END (Args);
 
   // Determine level string
   switch (Level) {
@@ -464,7 +568,7 @@ Xbox360Log (
     TimeStr,
     mLogSequence,
     LevelStr,
-    MessageBuffer
+    Message
   );
 
   // Get current log file name (based on today's date)
@@ -473,13 +577,13 @@ Xbox360Log (
   // Try to use driver's loaded image to find the correct ESP partition
   if (mDriverImageHandle != NULL) {
     EFI_LOADED_IMAGE_PROTOCOL *LoadedImage;
-    
+
     Status = gBS->HandleProtocol (
                     mDriverImageHandle,
                     &gEfiLoadedImageProtocolGuid,
                     (VOID **)&LoadedImage
                     );
-    
+
     if (!EFI_ERROR (Status) && LoadedImage->DeviceHandle != NULL) {
       // Try to get file system from the device where driver was loaded
       Status = gBS->HandleProtocol (
@@ -487,138 +591,131 @@ Xbox360Log (
                       &gEfiSimpleFileSystemProtocolGuid,
                       (VOID **)&Fs
                       );
-      
+
       if (!EFI_ERROR (Status)) {
         Status = Fs->OpenVolume (Fs, &Root);
-        
+
         if (!EFI_ERROR (Status)) {
           // This is the partition where the driver was loaded from
-          // Try to write log here first
-          goto WriteToPartition;
+          Written = WriteLogEntryToRoot (Root, LogFileName, LogBuffer, TimeStr);
+          Root->Close (Root);
+          if (Written) {
+            return;  // Success
+          }
         }
       }
     }
   }
 
-  // Fallback: Try to find ESP partition by enumerating all file systems
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid,
-                  NULL,
-                  &HandleCount,
-                  &HandleBuffer
-                  );
-  if (EFI_ERROR (Status)) {
+  // Never redirect diagnostic output to another disk.
+}
+
+/**
+  Periodic TPL_CALLBACK timer handler: drain the deferred log queue to disk.
+
+  Entries are copied out of the queue under a TPL_HIGH_LEVEL guard, then
+  written at TPL_CALLBACK where file I/O is legal. A drained line carries the
+  flush-time timestamp (GetTime is not callable above TPL_CALLBACK, so the
+  event time was never captured) and a [deferred] tag so readers know it can
+  be up to one timer period late and slightly reordered against direct lines.
+
+  @param  Event    Timer event (unused).
+  @param  Context  Unused.
+
+  @retval None
+**/
+STATIC
+VOID
+EFIAPI
+DeferredLogFlushHandler (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_TPL             OldTpl;
+  DEFERRED_LOG_ENTRY  Entry;
+  CHAR8               Tagged[DEFERRED_LOG_MSG_SIZE + 16];
+  UINT32              Dropped;
+
+  Dropped = 0;
+
+  for (;;) {
+    OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+    if (mDeferredTail == mDeferredHead) {
+      Dropped          = mDeferredDropped;
+      mDeferredDropped = 0;
+      gBS->RestoreTPL (OldTpl);
+      break;
+    }
+    CopyMem (&Entry, &mDeferredQueue[mDeferredTail % DEFERRED_LOG_SLOTS], sizeof (Entry));
+    mDeferredTail++;
+    gBS->RestoreTPL (OldTpl);
+
+    AsciiSPrint (Tagged, sizeof (Tagged), "%a [deferred]", Entry.Message);
+    LogWriteMessage (Entry.Level, Tagged);
+  }
+
+  if (Dropped != 0) {
+    AsciiSPrint (Tagged, sizeof (Tagged), "Deferred log queue overflow: %u message(s) lost", Dropped);
+    LogWriteMessage (LOG_LEVEL_WARN, Tagged);
+  }
+}
+
+/**
+  Write a formatted log entry to the daily log file.
+
+  @param  Level    Log level (INFO/WARN/ERROR)
+  @param  Format   Printf-style format string (ASCII)
+  @param  ...      Variable arguments
+
+  @retval None
+**/
+VOID
+EFIAPI
+Xbox360Log (
+  IN UINT8        Level,
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+  CHAR8    MessageBuffer[DEFERRED_LOG_MSG_SIZE];
+  VA_LIST  Args;
+  EFI_TPL  OldTpl;
+
+  // Format message
+  VA_START (Args, Format);
+  AsciiVSPrint (MessageBuffer, sizeof (MessageBuffer), Format, Args);
+  VA_END (Args);
+
+  //
+  // The FAT driver acquires its locks at TPL_CALLBACK. Logging from a higher
+  // TPL (e.g. the USB async interrupt callback at TPL_NOTIFY, which is where
+  // every input report is handled) must not touch the file system -- doing so
+  // makes the FAT driver raise to a *lower* TPL, which is illegal and wedges
+  // the system (the pre-v1.4.1 lockups). Queue the message instead;
+  // DeferredLogFlushHandler writes it out at TPL_CALLBACK.
+  //
+  if (EfiGetCurrentTpl () > TPL_CALLBACK) {
+    if (mDeferredFlushTimer == NULL) {
+      return;  // no flush timer running, nothing would ever drain the queue
+    }
+    OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+    if ((mDeferredHead - mDeferredTail) < DEFERRED_LOG_SLOTS) {
+      mDeferredQueue[mDeferredHead % DEFERRED_LOG_SLOTS].Level = Level;
+      CopyMem (
+        mDeferredQueue[mDeferredHead % DEFERRED_LOG_SLOTS].Message,
+        MessageBuffer,
+        DEFERRED_LOG_MSG_SIZE
+        );
+      mDeferredHead++;
+    } else {
+      mDeferredDropped++;
+    }
+    gBS->RestoreTPL (OldTpl);
     return;
   }
 
-  for (Index = 0; Index < HandleCount; Index++) {
-    Status = gBS->HandleProtocol (
-                    HandleBuffer[Index],
-                    &gEfiSimpleFileSystemProtocolGuid,
-                    (VOID **)&Fs
-                    );
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-
-    Status = Fs->OpenVolume (Fs, &Root);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-
-WriteToPartition:
-    // Ensure Xbox360 directory exists
-    EFI_FILE_PROTOCOL *XboxDir;
-    Status = Root->Open (
-                     Root,
-                     &XboxDir,
-                     L"\\EFI\\Xbox360",
-                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
-                     EFI_FILE_DIRECTORY
-                     );
-    if (!EFI_ERROR (Status)) {
-      XboxDir->Close (XboxDir);
-    }
-
-    // Check if log rotation needed (only check once per session)
-    if (!mLogInitialized) {
-      CheckLogRotation (Root, LogFileName);
-      CopyMem (mCurrentLogFileName, LogFileName, sizeof(LogFileName));
-    }
-
-    // Open/create log file
-    UnicodeSPrint (LogFilePath, sizeof(LogFilePath), L"\\EFI\\Xbox360\\%S", LogFileName);
-    
-    Status = Root->Open (
-                     Root,
-                     &LogFile,
-                     LogFilePath,
-                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
-                     0
-                     );
-    
-    if (!EFI_ERROR (Status)) {
-      // On first log of this session, add separator
-      if (!mLogInitialized) {
-        CHAR8 Separator[128];
-        UINTN SepSize;
-        
-        AsciiSPrint (
-          Separator,
-          sizeof(Separator),
-          "\n========== Driver Loaded: %a ==========\n",
-          TimeStr
-        );
-        SepSize = AsciiStrLen (Separator);
-        
-        // Seek to end
-        FileInfoSize = SIZE_OF_EFI_FILE_INFO + 256;
-        FileInfo = AllocateZeroPool (FileInfoSize);
-        if (FileInfo != NULL) {
-          Status = LogFile->GetInfo (LogFile, &gEfiFileInfoGuid, &FileInfoSize, FileInfo);
-          if (!EFI_ERROR (Status)) {
-            FileSize = FileInfo->FileSize;
-            LogFile->SetPosition (LogFile, FileSize);
-          }
-          FreePool (FileInfo);
-        }
-        
-        LogFile->Write (LogFile, &SepSize, Separator);
-        mLogInitialized = TRUE;
-      } else {
-        // Seek to end for append
-        FileInfoSize = SIZE_OF_EFI_FILE_INFO + 256;
-        FileInfo = AllocateZeroPool (FileInfoSize);
-        if (FileInfo != NULL) {
-          Status = LogFile->GetInfo (LogFile, &gEfiFileInfoGuid, &FileInfoSize, FileInfo);
-          if (!EFI_ERROR (Status)) {
-            FileSize = FileInfo->FileSize;
-            LogFile->SetPosition (LogFile, FileSize);
-          }
-          FreePool (FileInfo);
-        }
-      }
-
-      // Write log entry
-      BufferSize = AsciiStrLen (LogBuffer);
-      LogFile->Write (LogFile, &BufferSize, LogBuffer);
-      LogFile->Flush (LogFile);
-      LogFile->Close (LogFile);
-      
-      Root->Close (Root);
-      if (HandleBuffer != NULL) {
-        gBS->FreePool (HandleBuffer);
-      }
-      return;  // Success
-    }
-
-    Root->Close (Root);
-  }
-
-  if (HandleBuffer != NULL) {
-    gBS->FreePool (HandleBuffer);
-  }
+  LogWriteMessage (Level, MessageBuffer);
 }
 
 /**
@@ -632,7 +729,6 @@ Xbox360LogCleanup (
   VOID
   )
 {
-#if XBOX360_LOG_ENABLED
   EFI_STATUS                       Status;
   UINTN                            HandleCount;
   EFI_HANDLE                       *HandleBuffer;
@@ -672,7 +768,6 @@ Xbox360LogCleanup (
   }
 
   gBS->FreePool (HandleBuffer);
-#endif
 }
 
 /**
@@ -689,6 +784,70 @@ Xbox360LogSetImageHandle (
   IN EFI_HANDLE  ImageHandle
   )
 {
+  EFI_STATUS  Status;
+
   mDriverImageHandle = ImageHandle;
+
+  //
+  // Start the deferred-log flush timer: a periodic TPL_CALLBACK tick that
+  // writes out messages logged above TPL_CALLBACK (see Xbox360Log). Without
+  // it, everything logged from the USB interrupt path is silently lost.
+  //
+  if (mDeferredFlushTimer == NULL) {
+    Status = gBS->CreateEvent (
+                    EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                    TPL_CALLBACK,
+                    DeferredLogFlushHandler,
+                    NULL,
+                    &mDeferredFlushTimer
+                    );
+    if (!EFI_ERROR (Status)) {
+      // 250ms in 100ns units
+      Status = gBS->SetTimer (mDeferredFlushTimer, TimerPeriodic, 2500000);
+      if (EFI_ERROR (Status)) {
+        gBS->CloseEvent (mDeferredFlushTimer);
+        mDeferredFlushTimer = NULL;
+      }
+    } else {
+      mDeferredFlushTimer = NULL;
+    }
+  }
 }
+
+#else // !XBOX360_LOG_ENABLED
+
+//
+// File logging is compiled out (RELEASE builds): writing to the ESP from a
+// boot-critical driver is a flash-wear and FAT-corruption hazard, and must
+// never happen from event callbacks. Keep the public entry points as no-op
+// stubs so callers need no conditional compilation.
+//
+
+VOID
+EFIAPI
+Xbox360Log (
+  IN UINT8        Level,
+  IN CONST CHAR8  *Format,
+  ...
+  )
+{
+}
+
+VOID
+EFIAPI
+Xbox360LogCleanup (
+  VOID
+  )
+{
+}
+
+VOID
+EFIAPI
+Xbox360LogSetImageHandle (
+  IN EFI_HANDLE  ImageHandle
+  )
+{
+}
+
+#endif // XBOX360_LOG_ENABLED
 

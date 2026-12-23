@@ -110,9 +110,10 @@ LeftStickMouseCurve=2            # Response curve:
 # LeftStickRightMapping=KeyRight
 
 # ==================
-# Right Stick (default: Scroll mode)
+# Right Stick (default: Mouse mode)
 # ==================
-RightStickMode=Scroll
+RightStickMode=Mouse
+RightStickMouseSensitivity=50
 RightStickScrollSensitivity=30   # 1-100, higher = faster scroll
 
 # Right stick scroll mode settings

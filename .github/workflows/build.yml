@@ -13,6 +13,12 @@ permissions:
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [RELEASE, DEBUG]
+    env:
+      PROFILE: ${{ matrix.profile }}
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
@@ -65,14 +71,22 @@ jobs:
         export WORKSPACE=$PWD
         export PACKAGES_PATH=$WORKSPACE
         source edksetup.sh
-        build -a X64 -t GCC5 -b RELEASE -p MdeModulePkg/MdeModulePkg.dsc -m MdeModulePkg/Bus/Usb/UsbXbox360Dxe/UsbXbox360Dxe.inf
+        build -a X64 -t GCC5 -b "$PROFILE" -p MdeModulePkg/MdeModulePkg.dsc -m MdeModulePkg/Bus/Usb/UsbXbox360Dxe/UsbXbox360Dxe.inf
         
     - name: Prepare artifact
       run: |
         mkdir -p output
-        cp edk2/Build/MdeModule/RELEASE_GCC5/X64/UsbXbox360Dxe.efi output/
+        cp edk2/Build/MdeModule/${PROFILE}_GCC5/X64/UsbXbox360Dxe.efi output/
         cp config.ini.example output/
-        cp README.md output/
+        cp README.md DIAGNOSTICS.md LICENSE output/
+        echo "$PROFILE $GITHUB_SHA" > output/build.txt
+        python3 - "$PROFILE" <<'PYTHON'
+        import pathlib, sys
+        data = pathlib.Path("output/UsbXbox360Dxe.efi").read_bytes()
+        for marker in (b"USB snapshot:", b"Patriot-X64-Debug"):
+            if (marker in data) != (sys.argv[1] == "DEBUG"):
+                raise SystemExit(f"Wrong logging profile: {marker}")
+        PYTHON
         set -o pipefail
         python3 verify_efi.py output/UsbXbox360Dxe.efi | tee output/layout.txt
         (cd output && sha256sum UsbXbox360Dxe.efi > SHA256SUMS)
@@ -80,6 +94,6 @@ jobs:
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
-        name: UsbXbox360Dxe-${{ github.sha }}
+        name: UsbXbox360Dxe-${{ matrix.profile }}-${{ github.sha }}
         path: output/*
         

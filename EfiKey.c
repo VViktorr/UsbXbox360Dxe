@@ -11,6 +11,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "KeyBoard.h"
 #include "AsusAllyDevice.h"
 
+#if XBOX360_LOG_ENABLED
 // Take one read-only snapshot before binding, including interfaces already
 // claimed by firmware. Do not disconnect drivers or change USB configuration.
 STATIC
@@ -62,6 +63,9 @@ TraceUsbInventory (VOID)
 }
 
 //
+#endif
+
+//
 // USB Keyboard Driver Global Variables
 //
 EFI_DRIVER_BINDING_PROTOCOL  gUsbKeyboardDriverBinding = {
@@ -94,12 +98,9 @@ USBKeyboardDriverBindingEntryPoint (
 {
   EFI_STATUS  Status;
 
-  // Set image handle for logging system to locate correct ESP partition
-  Xbox360LogSetImageHandle (ImageHandle);
 
-  LOG_INFO ("Xbox360 Driver Entry Point called");
 
-  TraceUsbInventory ();
+
   Status = EfiLibInstallDriverBindingComponentName2 (
              ImageHandle,
              SystemTable,
@@ -112,7 +113,12 @@ USBKeyboardDriverBindingEntryPoint (
   if (EFI_ERROR (Status)) {
     LOG_ERROR ("Failed to install driver binding: %r", Status);
   } else {
+    // Arm the debug timer only when the image will remain resident.
+#if XBOX360_LOG_ENABLED
+    Xbox360LogSetImageHandle (ImageHandle);
     LOG_INFO ("Driver binding installed successfully");
+    TraceUsbInventory ();
+#endif
   }
 
   ASSERT_EFI_ERROR (Status);
@@ -522,18 +528,29 @@ USBKeyboardDriverBindingStart (
   PollingInterval = UsbKeyboardDevice->IntEndpointDescriptor.Interval;
   PacketSize      = (UINT8)(UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize);
 
-  LOG_INFO ("Starting USB async interrupt transfer (EP:0x%02X Interval:%dms PacketSize:%d)", 
-            EndpointAddr, PollingInterval, PacketSize);
+  if (UsbKeyboardDevice->DeviceType == DEVICE_TYPE_ASUS_ALLY) {
+    //
+    // The Ally X delivers input only via explicit polling (see
+    // AsusAllyPollingHandler). Submitting an async interrupt transfer on the
+    // same endpoint would leave two concurrent transfers on one endpoint
+    // ring, which the EDK2 XHCI driver does not support and can wedge.
+    //
+    LOG_INFO ("ASUS Ally: skipping async interrupt transfer (device is polled)");
+    Status = EFI_SUCCESS;
+  } else {
+    LOG_INFO ("Starting USB async interrupt transfer (EP:0x%02X Interval:%dms PacketSize:%d)",
+              EndpointAddr, PollingInterval, PacketSize);
 
-  Status = UsbIo->UsbAsyncInterruptTransfer (
-                    UsbIo,
-                    EndpointAddr,
-                    TRUE,
-                    PollingInterval,
-                    PacketSize,
-                    KeyboardHandler,
-                    UsbKeyboardDevice
-                    );
+    Status = UsbIo->UsbAsyncInterruptTransfer (
+                      UsbIo,
+                      EndpointAddr,
+                      TRUE,
+                      PollingInterval,
+                      PacketSize,
+                      KeyboardHandler,
+                      UsbKeyboardDevice
+                      );
+  }
 
   if (EFI_ERROR (Status)) {
     LOG_ERROR ("USB async interrupt transfer failed: %r", Status);
@@ -723,15 +740,17 @@ USBKeyboardDriverBindingStop (
   //
   // Delete the Asynchronous Interrupt Transfer from this device
   //
-  UsbKeyboardDevice->UsbIo->UsbAsyncInterruptTransfer (
-                              UsbKeyboardDevice->UsbIo,
-                              UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
-                              FALSE,
-                              UsbKeyboardDevice->IntEndpointDescriptor.Interval,
-                              0,
-                              NULL,
-                              NULL
-                              );
+  if (UsbKeyboardDevice->DeviceType != DEVICE_TYPE_ASUS_ALLY) {
+    UsbKeyboardDevice->UsbIo->UsbAsyncInterruptTransfer (
+                                UsbKeyboardDevice->UsbIo,
+                                UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress,
+                                FALSE,
+                                UsbKeyboardDevice->IntEndpointDescriptor.Interval,
+                                0,
+                                NULL,
+                                NULL
+                                );
+  }
 
   gBS->CloseProtocol (
          Controller,
