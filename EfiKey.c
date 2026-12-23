@@ -11,6 +11,25 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "KeyBoard.h"
 #include "AsusAllyDevice.h"
 
+// Check descriptors before requesting BY_DRIVER ownership. Leave both HID
+// interfaces and all unrelated devices with their current firmware drivers.
+STATIC
+BOOLEAN
+PatriotXInput (EFI_USB_IO_PROTOCOL *Io)
+{
+  EFI_USB_DEVICE_DESCRIPTOR D;
+  EFI_USB_INTERFACE_DESCRIPTOR I;
+  if (EFI_ERROR (Io->UsbGetDeviceDescriptor (Io, &D)) ||
+      D.IdVendor != 0x2DC8 || D.IdProduct != 0x310B ||
+      EFI_ERROR (Io->UsbGetInterfaceDescriptor (Io, &I))) {
+    return FALSE;
+  }
+  LOG_INFO ("Patriot47 candidate %u %02x/%02x/%02x", I.InterfaceNumber,
+            I.InterfaceClass, I.InterfaceSubClass, I.InterfaceProtocol);
+  return I.InterfaceNumber == 0 && I.InterfaceClass == 0xFF &&
+         I.InterfaceSubClass == 0x5D && I.InterfaceProtocol == 1;
+}
+
 #if XBOX360_LOG_ENABLED
 // Take one read-only snapshot before binding, including interfaces already
 // claimed by firmware. Do not disconnect drivers or change USB configuration.
@@ -118,9 +137,9 @@ USBKeyboardDriverBindingEntryPoint (
   if (EFI_ERROR (Status)) {
     LOG_ERROR ("Failed to install driver binding: %r", Status);
   } else {
-    // Arm the debug timer only when the image will remain resident.
+
 #if XBOX360_LOG_ENABLED
-    LOG_INFO ("03 binding registered, starting timer");
+    LOG_INFO ("03 binding registered, no log timer");
     Xbox360LogSetImageHandle (ImageHandle);
     LOG_INFO ("Driver binding installed successfully");
     LOG_INFO ("05 USB snapshot begin");
@@ -156,11 +175,9 @@ USBKeyboardDriverBindingSupported (
 
   //
   if (Controller == NULL) { return EFI_UNSUPPORTED; }
-  // Skip unrelated handles before requesting USB ownership.
-  Status = gBS->OpenProtocol (Controller, &gEfiUsbIoProtocolGuid, NULL,
-                              This->DriverBindingHandle, Controller, EFI_OPEN_PROTOCOL_TEST_PROTOCOL);
-  if (EFI_ERROR (Status)) { return Status; }
-  LOG_INFO ("10 Supported USB enter handle=%p", Controller);
+  Status = gBS->HandleProtocol (Controller, &gEfiUsbIoProtocolGuid, (VOID **)&UsbIo);
+  if (EFI_ERROR (Status) || !PatriotXInput (UsbIo)) { return EFI_UNSUPPORTED; }
+  LOG_INFO ("10 Supported XInput handle=%p", Controller);
   // Check if USB I/O Protocol is attached on the controller handle.
   //
   Status = gBS->OpenProtocol (
@@ -178,23 +195,7 @@ USBKeyboardDriverBindingSupported (
     return Status;
   }
 
-  LOG_INFO ("Supported USB opened handle=%p", Controller);
-  // We have a USB device, check if it's an Xbox 360 controller
-  // (IsUSBKeyboard will log the device VID/PID)
-  //
-  // Use the USB I/O Protocol interface to check whether Controller is
-  // a keyboard device that can be managed by this driver.
-  //
   Status = EFI_SUCCESS;
-
-  LOG_INFO ("10 reading device descriptor");
-  if (!IsUSBKeyboard (UsbIo)) {
-    Status = EFI_UNSUPPORTED;
-  } else {
-    // Found a matching device
-    LOG_INFO ("Xbox 360 controller match confirmed, will attempt to bind driver");
-  }
-
   LOG_INFO ("11 Supported handle=%p match=%r closing", Controller, Status);
   gBS->CloseProtocol (
          Controller,
@@ -243,6 +244,8 @@ USBKeyboardDriverBindingStart (
   BOOLEAN                      Found;
   EFI_TPL                      OldTpl;
 
+  Status = gBS->HandleProtocol (Controller, &gEfiUsbIoProtocolGuid, (VOID **)&UsbIo);
+  if (EFI_ERROR (Status) || !PatriotXInput (UsbIo)) { return EFI_UNSUPPORTED; }
   LOG_INFO ("19 DriverBindingStart called for controller %p", Controller);
 
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
@@ -522,25 +525,10 @@ USBKeyboardDriverBindingStart (
   LOG_INFO ("Device reset completed successfully");
 
   //
-  // Attempt to install Simple Pointer Protocol for mouse support
-  // This is optional - if it fails, we still have keyboard functionality
-  //
-  LOG_INFO ("41 install pointer");
-  Status = gBS->InstallMultipleProtocolInterfaces (
-                  &Controller,
-                  &gEfiSimplePointerProtocolGuid,
-                  &UsbKeyboardDevice->SimplePointer,
-                  NULL
-                  );
-  if (!EFI_ERROR (Status)) {
-    UsbKeyboardDevice->SimplePointerInstalled = TRUE;
-    LOG_INFO ("SimplePointer protocol installed successfully");
-  } else {
-    UsbKeyboardDevice->SimplePointerInstalled = FALSE;
-    LOG_WARN ("SimplePointer protocol installation failed: %r (continuing without mouse support)", Status);
-  }
+  // Patriot keyboard-only profile.
+  UsbKeyboardDevice->SimplePointerInstalled = FALSE;
+  LOG_INFO ("41 pointer disabled");
 
-  //
   // Submit Asynchronous Interrupt Transfer to manage this device.
   //
   EndpointAddr    = UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress;

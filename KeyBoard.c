@@ -779,9 +779,8 @@ InitUSBKeyboard (
   IN OUT USB_KB_DEV  *UsbKeyboardDevice
   )
 {
-  UINT16      ConfigValue;
   EFI_STATUS  Status;
-  UINT32      TransferResult;
+  XBOX360_CONFIG *Config;
 
   REPORT_STATUS_CODE_WITH_DEVICE_PATH (
     EFI_PROGRESS_CODE,
@@ -790,17 +789,16 @@ InitUSBKeyboard (
     );
 
   //
-  // Load configuration from file (or use defaults)
-  //
-  LOG_INFO ("30 load configuration");
-  LoadConfigWithMigration(GetGlobalConfig());
-
-  //
-  // Initialize dynamic device list with custom devices
-  //
-  LOG_INFO ("31 initialize device list");
-  InitializeDeviceList(GetGlobalConfig());
-
+  // No disk configuration or discovery during binding. HID key usages.
+  Config = GetGlobalConfig ();
+  SetMem (Config->ButtonMap, sizeof (Config->ButtonMap), 0xFF);
+  Config->ButtonMap[0] = 0x52;
+  Config->ButtonMap[1] = 0x51;
+  Config->ButtonMap[2] = 0x50;
+  Config->ButtonMap[3] = 0x4F;
+  Config->ButtonMap[12] = 0x28;
+  Config->ButtonMap[13] = 0x29;
+  LOG_INFO ("30 Patriot47 D-pad + A/B only");
   LOG_INFO ("32 allocate queues");
   InitQueue (&UsbKeyboardDevice->UsbKeyQueue, sizeof (USB_KEY));
   InitQueue (&UsbKeyboardDevice->EfiKeyQueue, sizeof (EFI_KEY_DATA));
@@ -813,42 +811,7 @@ InitUSBKeyboard (
     return EFI_OUT_OF_RESOURCES;
   }
 
-  // Use the config out of the descriptor
-  // Assumed the first config is the correct one and this is not always the case
-  //
-  LOG_INFO ("33 USB get configuration");
-  Status = UsbGetConfiguration (
-             UsbKeyboardDevice->UsbIo,
-             &ConfigValue,
-             &TransferResult
-             );
-  if (EFI_ERROR (Status)) {
-    ConfigValue = 0x01;
-    //
-    // Uses default configuration to configure the USB Keyboard device.
-    //
-  LOG_INFO ("34 USB set configuration");
-    Status = UsbSetConfiguration (
-               UsbKeyboardDevice->UsbIo,
-               ConfigValue,
-               &TransferResult
-               );
-    if (EFI_ERROR (Status)) {
-      //
-      // If configuration could not be set here, it means
-      // the keyboard interface has some errors and could
-      // not be initialized
-      //
-      REPORT_STATUS_CODE_WITH_DEVICE_PATH (
-        EFI_ERROR_CODE | EFI_ERROR_MINOR,
-        (EFI_PERIPHERAL_KEYBOARD | EFI_P_EC_INTERFACE_ERROR),
-        UsbKeyboardDevice->DevicePath
-        );
-
-      return EFI_DEVICE_ERROR;
-    }
-  }
-
+  // Never SET_CONFIGURATION on a composite receiver shared with HID.
   UsbKeyboardDevice->CtrlOn    = FALSE;
   UsbKeyboardDevice->AltOn     = FALSE;
   UsbKeyboardDevice->ShiftOn   = FALSE;

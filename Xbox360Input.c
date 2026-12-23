@@ -715,6 +715,10 @@ KeyboardHandler (
   }
 
   Report = (UINT8 *)Data;
+  // Standard 20-byte Xbox 360 state only. Ignore status and partial frames.
+  if (DataLength < 20 || Report[0] != 0 || Report[1] != 20) {
+    return EFI_SUCCESS;
+  }
 
   //
   // Handle different device types
@@ -739,108 +743,15 @@ KeyboardHandler (
   //
   OldButtons = UsbKeyboardDevice->XboxState.Buttons;
   NewButtons = (UINT16)(Report[2] | ((UINT16)Report[3] << 8));
+  NewButtons &= 0x300F;
   if (OldButtons != NewButtons) {
     ProcessButtonChanges (UsbKeyboardDevice, OldButtons, NewButtons);
     UsbKeyboardDevice->XboxState.Buttons = NewButtons;
   }
 
   //
-  // Parse trigger state (bytes 4-5)
-  //
-  if (DataLength >= 6) {
-    UINT8    LeftTrigger;
-    UINT8    RightTrigger;
-    BOOLEAN  LeftTriggerPressed;
-    BOOLEAN  RightTriggerPressed;
-    BOOLEAN  OldLeftTrigger;
-    BOOLEAN  OldRightTrigger;
-
-    LeftTrigger = Report[4];
-    RightTrigger = Report[5];
-
-    // Check triggers against threshold
-    LeftTriggerPressed = (LeftTrigger > GetGlobalConfig()->TriggerThreshold);
-    RightTriggerPressed = (RightTrigger > GetGlobalConfig()->TriggerThreshold);
-
-    // Get previous trigger states
-    OldLeftTrigger = UsbKeyboardDevice->XboxState.LeftTriggerActive;
-    OldRightTrigger = UsbKeyboardDevice->XboxState.RightTriggerActive;
-
-    // Handle left trigger state change
-    if (LeftTriggerPressed != OldLeftTrigger) {
-      UINT8 LeftTriggerMapping = GetGlobalConfig()->LeftTriggerKey;
-      
-      if (LeftTriggerMapping == FUNCTION_CODE_MOUSE_LEFT) {
-        if (UsbKeyboardDevice->SimplePointerInstalled) {
-          UsbKeyboardDevice->SimplePointerState.LeftButton = LeftTriggerPressed;
-        }
-      } else if (LeftTriggerMapping == FUNCTION_CODE_MOUSE_RIGHT) {
-        if (UsbKeyboardDevice->SimplePointerInstalled) {
-          UsbKeyboardDevice->SimplePointerState.RightButton = LeftTriggerPressed;
-        }
-      } else if (LeftTriggerMapping != 0xFF) {
-        // Standard keyboard key
-        QueueButtonTransition(
-          UsbKeyboardDevice,
-          LeftTriggerMapping,
-          LeftTriggerPressed
-        );
-      }
-      UsbKeyboardDevice->XboxState.LeftTriggerActive = LeftTriggerPressed;
-    }
-
-    // Handle right trigger state change
-    if (RightTriggerPressed != OldRightTrigger) {
-      UINT8 RightTriggerMapping = GetGlobalConfig()->RightTriggerKey;
-      
-      if (RightTriggerMapping == FUNCTION_CODE_MOUSE_LEFT) {
-        if (UsbKeyboardDevice->SimplePointerInstalled) {
-          UsbKeyboardDevice->SimplePointerState.LeftButton = RightTriggerPressed;
-        }
-      } else if (RightTriggerMapping == FUNCTION_CODE_MOUSE_RIGHT) {
-        if (UsbKeyboardDevice->SimplePointerInstalled) {
-          UsbKeyboardDevice->SimplePointerState.RightButton = RightTriggerPressed;
-        }
-      } else if (RightTriggerMapping != 0xFF) {
-        // Standard keyboard key
-        QueueButtonTransition(
-          UsbKeyboardDevice,
-          RightTriggerMapping,
-          RightTriggerPressed
-        );
-      }
-      UsbKeyboardDevice->XboxState.RightTriggerActive = RightTriggerPressed;
-    }
-  }
-
-  //
-  // Parse analog stick state (bytes 6-13)
-  //
-  if (DataLength >= 14) {
-    INT16  OldLeftX, OldLeftY, OldRightX, OldRightY;
-    
-    // Save old values
-    OldLeftX = UsbKeyboardDevice->XboxState.LeftStickX;
-    OldLeftY = UsbKeyboardDevice->XboxState.LeftStickY;
-    OldRightX = UsbKeyboardDevice->XboxState.RightStickX;
-    OldRightY = UsbKeyboardDevice->XboxState.RightStickY;
-    
-    // Read new values (little-endian, signed 16-bit)
-    UsbKeyboardDevice->XboxState.LeftStickX = 
-      (INT16)(Report[6] | ((UINT16)Report[7] << 8));
-    UsbKeyboardDevice->XboxState.LeftStickY = 
-      (INT16)(Report[8] | ((UINT16)Report[9] << 8));
-    UsbKeyboardDevice->XboxState.RightStickX = 
-      (INT16)(Report[10] | ((UINT16)Report[11] << 8));
-    UsbKeyboardDevice->XboxState.RightStickY = 
-      (INT16)(Report[12] | ((UINT16)Report[13] << 8));
-    
-    // Process stick changes (direction keys mode)
-    ProcessStickChanges(
-      UsbKeyboardDevice,
-      OldLeftX, OldLeftY, OldRightX, OldRightY
-    );
-  }
+  // Analog inputs intentionally ignored. Keep the optional helper referenced.
+  (VOID)ProcessStickChanges;
 
   UsbKeyboardDevice->RepeatKey = 0;
   if (UsbKeyboardDevice->RepeatTimer != NULL) {
