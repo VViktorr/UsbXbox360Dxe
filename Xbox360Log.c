@@ -71,6 +71,7 @@ GetCurrentTime (
   }
 
   Status = gRT->GetTime (Time, NULL);
+  if (EFI_ERROR (Status)) { ZeroMem (Time, sizeof (*Time)); }
   return Status;
 }
 
@@ -323,7 +324,7 @@ CleanupOldLogFiles (
     DeleteCount = LogFileCount - XBOX360_LOG_MAX_FILES;
     for (Index = 0; Index < DeleteCount; Index++) {
       CHAR16 FilePath[128];
-      UnicodeSPrint (FilePath, sizeof(FilePath), L"\\EFI\\Xbox360\\%S", LogFiles[Index]);
+      UnicodeSPrint (FilePath, sizeof(FilePath), L"\\EFI\\Xbox360\\%s", LogFiles[Index]);
       
       Status = Root->Open (
                        Root,
@@ -371,7 +372,7 @@ CheckLogRotation (
   UINT64             FileSize;
   CHAR16             FilePath[128];
 
-  UnicodeSPrint (FilePath, sizeof(FilePath), L"\\EFI\\Xbox360\\%S", CurrentLog);
+  UnicodeSPrint (FilePath, sizeof(FilePath), L"\\EFI\\Xbox360\\%s", CurrentLog);
 
   // Try to open existing log file
   Status = Root->Open (
@@ -437,8 +438,6 @@ WriteLogEntryToRoot (
   EFI_STATUS         Status;
   EFI_FILE_PROTOCOL  *XboxDir;
   EFI_FILE_PROTOCOL  *LogFile;
-  EFI_FILE_INFO      *FileInfo;
-  UINTN              FileInfoSize;
   UINTN              BufferSize;
   CHAR16             LogFilePath[128];
 
@@ -461,7 +460,7 @@ WriteLogEntryToRoot (
   }
 
   // Open/create log file
-  UnicodeSPrint (LogFilePath, sizeof (LogFilePath), L"\\EFI\\Xbox360\\%S", LogFileName);
+  UnicodeSPrint (LogFilePath, sizeof (LogFilePath), L"\\EFI\\Xbox360\\%s", LogFileName);
 
   Status = Root->Open (
                    Root,
@@ -474,15 +473,10 @@ WriteLogEntryToRoot (
     return FALSE;
   }
 
-  // Seek to end for append
-  FileInfoSize = SIZE_OF_EFI_FILE_INFO + 256;
-  FileInfo = AllocateZeroPool (FileInfoSize);
-  if (FileInfo != NULL) {
-    Status = LogFile->GetInfo (LogFile, &gEfiFileInfoGuid, &FileInfoSize, FileInfo);
-    if (!EFI_ERROR (Status)) {
-      LogFile->SetPosition (LogFile, FileInfo->FileSize);
-    }
-    FreePool (FileInfo);
+  Status = LogFile->SetPosition (LogFile, MAX_UINT64);
+  if (EFI_ERROR (Status)) {
+    LogFile->Close (LogFile);
+    return FALSE;
   }
 
   // On first log of this session, add separator
@@ -504,11 +498,10 @@ WriteLogEntryToRoot (
 
   // Write log entry
   BufferSize = AsciiStrLen (LogBuffer);
-  LogFile->Write (LogFile, &BufferSize, LogBuffer);
-  LogFile->Flush (LogFile);
+  Status = LogFile->Write (LogFile, &BufferSize, LogBuffer);
+  if (!EFI_ERROR (Status)) { Status = LogFile->Flush (LogFile); }
   LogFile->Close (LogFile);
-
-  return TRUE;
+  return (BOOLEAN)(!EFI_ERROR (Status) && BufferSize == AsciiStrLen (LogBuffer));
 }
 
 /**
@@ -537,6 +530,7 @@ LogWriteMessage (
   CHAR16                           LogFileName[64];
   BOOLEAN                          Written;
 
+  if (mLogSequence >= 512) { return; }
   // Increment sequence
   mLogSequence++;
 
@@ -637,9 +631,15 @@ DeferredLogFlushHandler (
   CHAR8               Tagged[DEFERRED_LOG_MSG_SIZE + 16];
   UINT32              Dropped;
 
-  Dropped = 0;
+  STATIC UINTN Tick = 0;
+  UINTN Budget;
+  if (Tick < 3) {
+    Tick++;
+    LOG_INFO ("Timer heartbeat %u", (UINT32)Tick);
+  }
 
-  for (;;) {
+  Dropped = 0;
+  for (Budget = 0; Budget < 4; Budget++) {
     OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
     if (mDeferredTail == mDeferredHead) {
       Dropped          = mDeferredDropped;
@@ -715,7 +715,9 @@ Xbox360Log (
     return;
   }
 
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
   LogWriteMessage (Level, MessageBuffer);
+  gBS->RestoreTPL (OldTpl);
 }
 
 /**
@@ -729,45 +731,17 @@ Xbox360LogCleanup (
   VOID
   )
 {
-  EFI_STATUS                       Status;
-  UINTN                            HandleCount;
-  EFI_HANDLE                       *HandleBuffer;
-  UINTN                            Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
-  EFI_FILE_PROTOCOL                *Root;
-
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid,
-                  NULL,
-                  &HandleCount,
-                  &HandleBuffer
-                  );
-  if (EFI_ERROR (Status)) {
-    return;
+  // Do not probe or delete files on unrelated volumes.
+  if (mDeferredFlushTimer != NULL) {
+    gBS->CloseEvent (mDeferredFlushTimer);
+    mDeferredFlushTimer = NULL;
   }
+}
 
-  for (Index = 0; Index < HandleCount; Index++) {
-    Status = gBS->HandleProtocol (
-                    HandleBuffer[Index],
-                    &gEfiSimpleFileSystemProtocolGuid,
-                    (VOID **)&Fs
-                    );
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-
-    Status = Fs->OpenVolume (Fs, &Root);
-    if (EFI_ERROR (Status)) {
-      continue;
-    }
-
-    CleanupOldLogFiles (Root);
-    Root->Close (Root);
-    break;  // Only need to clean once
-  }
-
-  gBS->FreePool (HandleBuffer);
+VOID PatriotBeginTrace (EFI_HANDLE Image)
+{
+  mDriverImageHandle = Image;
+  LOG_INFO ("01 entry image=%p tpl=%u", Image, (UINT32)EfiGetCurrentTpl ());
 }
 
 /**
@@ -811,6 +785,7 @@ Xbox360LogSetImageHandle (
     } else {
       mDeferredFlushTimer = NULL;
     }
+    LOG_INFO ("04 deferred timer result=%r", Status);
   }
 }
 

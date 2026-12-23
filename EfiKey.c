@@ -36,6 +36,7 @@ TraceUsbInventory (VOID)
   }
 
   for (I = 0; I < Count; ++I) {
+    LOG_INFO ("05 probe index=%u handle=%p", (UINT32)I, Handles[I]);
     Result = gBS->HandleProtocol (Handles[I], &gEfiUsbIoProtocolGuid, (VOID **)&Io);
     if (!EFI_ERROR (Result)) {
       Result = Io->UsbGetDeviceDescriptor (Io, &Device);
@@ -101,6 +102,10 @@ USBKeyboardDriverBindingEntryPoint (
 
 
 
+#if XBOX360_LOG_ENABLED
+  PatriotBeginTrace (ImageHandle);
+  LOG_INFO ("02 register binding begin");
+#endif
   Status = EfiLibInstallDriverBindingComponentName2 (
              ImageHandle,
              SystemTable,
@@ -115,13 +120,14 @@ USBKeyboardDriverBindingEntryPoint (
   } else {
     // Arm the debug timer only when the image will remain resident.
 #if XBOX360_LOG_ENABLED
+    LOG_INFO ("03 binding registered, starting timer");
     Xbox360LogSetImageHandle (ImageHandle);
     LOG_INFO ("Driver binding installed successfully");
+    LOG_INFO ("05 USB snapshot begin");
     TraceUsbInventory ();
+    LOG_INFO ("06 snapshot finished, returning to loader");
 #endif
   }
-
-  ASSERT_EFI_ERROR (Status);
 
   return Status;
 }
@@ -149,6 +155,12 @@ USBKeyboardDriverBindingSupported (
   EFI_USB_IO_PROTOCOL  *UsbIo;
 
   //
+  if (Controller == NULL) { return EFI_UNSUPPORTED; }
+  // Skip unrelated handles before requesting USB ownership.
+  Status = gBS->OpenProtocol (Controller, &gEfiUsbIoProtocolGuid, NULL,
+                              This->DriverBindingHandle, Controller, EFI_OPEN_PROTOCOL_TEST_PROTOCOL);
+  if (EFI_ERROR (Status)) { return Status; }
+  LOG_INFO ("10 Supported USB enter handle=%p", Controller);
   // Check if USB I/O Protocol is attached on the controller handle.
   //
   Status = gBS->OpenProtocol (
@@ -175,6 +187,7 @@ USBKeyboardDriverBindingSupported (
   //
   Status = EFI_SUCCESS;
 
+  LOG_INFO ("10 reading device descriptor");
   if (!IsUSBKeyboard (UsbIo)) {
     Status = EFI_UNSUPPORTED;
   } else {
@@ -182,6 +195,7 @@ USBKeyboardDriverBindingSupported (
     LOG_INFO ("Xbox 360 controller match confirmed, will attempt to bind driver");
   }
 
+  LOG_INFO ("11 Supported handle=%p match=%r closing", Controller, Status);
   gBS->CloseProtocol (
          Controller,
          &gEfiUsbIoProtocolGuid,
@@ -225,11 +239,11 @@ USBKeyboardDriverBindingStart (
   UINT8                        Index;
   UINT8                        EndpointAddr;
   UINT8                        PollingInterval;
-  UINT8                        PacketSize;
+  UINTN                        PacketSize;
   BOOLEAN                      Found;
   EFI_TPL                      OldTpl;
 
-  LOG_INFO ("DriverBindingStart called for controller %p", Controller);
+  LOG_INFO ("19 DriverBindingStart called for controller %p", Controller);
 
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
   //
@@ -254,7 +268,8 @@ USBKeyboardDriverBindingStart (
   // Allocate device structure first
   //
   UsbKeyboardDevice = AllocateZeroPool (sizeof (USB_KB_DEV));
-  ASSERT (UsbKeyboardDevice != NULL);
+  if (UsbKeyboardDevice == NULL) { Status = EFI_OUT_OF_RESOURCES; goto ErrorExit; }
+  LOG_INFO ("20 allocated, identifying controller");
   
   //
   // Detect device type and perform device-specific initialization
@@ -286,6 +301,7 @@ USBKeyboardDriverBindingStart (
   //
   // Get the Device Path Protocol on Controller's handle
   //
+  LOG_INFO ("21 opening device path");
   Status = gBS->OpenProtocol (
                   Controller,
                   &gEfiDevicePathProtocolGuid,
@@ -322,11 +338,13 @@ USBKeyboardDriverBindingStart (
   //
   // Get interface & endpoint descriptor
   //
-  UsbIo->UsbGetInterfaceDescriptor (
+  LOG_INFO ("22 reading interface");
+  Status = UsbIo->UsbGetInterfaceDescriptor (
            UsbIo,
            &UsbKeyboardDevice->InterfaceDescriptor
            );
 
+  if (EFI_ERROR (Status)) { goto ErrorExit; }
   EndpointNumber = UsbKeyboardDevice->InterfaceDescriptor.NumEndpoints;
 
   //
@@ -336,12 +354,14 @@ USBKeyboardDriverBindingStart (
   LOG_INFO ("Scanning %d endpoints for interrupt IN endpoint...", EndpointNumber);
   
   for (Index = 0; Index < EndpointNumber; Index++) {
-    UsbIo->UsbGetEndpointDescriptor (
+    LOG_INFO ("23 reading EP %u", (UINT32)Index);
+    Status = UsbIo->UsbGetEndpointDescriptor (
              UsbIo,
              Index,
              &EndpointDescriptor
              );
 
+    if (EFI_ERROR (Status)) { goto ErrorExit; }
     LOG_INFO ("  EP[%d]: Addr=0x%02X Attr=0x%02X MaxPkt=%d Interval=%d",
               Index,
               EndpointDescriptor.EndpointAddress,
@@ -378,6 +398,11 @@ USBKeyboardDriverBindingStart (
     goto ErrorExit;
   }
 
+  if ((UsbKeyboardDevice->IntEndpointDescriptor.Interval == 0) ||
+      ((UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize & 0x7FF) == 0)) {
+    Status = EFI_UNSUPPORTED;
+    goto ErrorExit;
+  }
   LOG_INFO ("Interrupt endpoint found, initializing device structure");
 
   REPORT_STATUS_CODE_WITH_DEVICE_PATH (
@@ -398,6 +423,7 @@ USBKeyboardDriverBindingStart (
 
   InitializeListHead (&UsbKeyboardDevice->NotifyList);
 
+  LOG_INFO ("24 create TimerEvent");
   Status = gBS->CreateEvent (
                   EVT_TIMER | EVT_NOTIFY_SIGNAL,
                   TPL_NOTIFY,
@@ -405,14 +431,13 @@ USBKeyboardDriverBindingStart (
                   UsbKeyboardDevice,
                   &UsbKeyboardDevice->TimerEvent
                   );
-  if (!EFI_ERROR (Status)) {
-    Status = gBS->SetTimer (UsbKeyboardDevice->TimerEvent, TimerPeriodic, KEYBOARD_TIMER_INTERVAL);
-  }
+  // Arm only once reset has initialized all queues.
 
   if (EFI_ERROR (Status)) {
     goto ErrorExit;
   }
 
+  LOG_INFO ("25 create SimpleInputEx.WaitForKeyEx");
   Status = gBS->CreateEvent (
                   EVT_NOTIFY_WAIT,
                   TPL_NOTIFY,
@@ -425,6 +450,7 @@ USBKeyboardDriverBindingStart (
     goto ErrorExit;
   }
 
+  LOG_INFO ("26 create SimpleInput.WaitForKey");
   Status = gBS->CreateEvent (
                   EVT_NOTIFY_WAIT,
                   TPL_NOTIFY,
@@ -436,6 +462,7 @@ USBKeyboardDriverBindingStart (
     goto ErrorExit;
   }
 
+  LOG_INFO ("27 create KeyNotifyProcessEvent");
   Status = gBS->CreateEvent (
                   EVT_NOTIFY_SIGNAL,
                   TPL_CALLBACK,
@@ -454,6 +481,7 @@ USBKeyboardDriverBindingStart (
   // when plugging into system, other conventional console devices could
   // distinguish it by its device path.
   //
+  LOG_INFO ("28 install input protocols");
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &Controller,
                   &gEfiSimpleTextInProtocolGuid,
@@ -467,17 +495,10 @@ USBKeyboardDriverBindingStart (
   }
 
   UsbKeyboardDevice->ControllerHandle = Controller;
+  LOG_INFO ("29 initialize keyboard layout");
   Status                              = InitKeyboardLayout (UsbKeyboardDevice);
   if (EFI_ERROR (Status)) {
-    gBS->UninstallMultipleProtocolInterfaces (
-           Controller,
-           &gEfiSimpleTextInProtocolGuid,
-           &UsbKeyboardDevice->SimpleInput,
-           &gEfiSimpleTextInputExProtocolGuid,
-           &UsbKeyboardDevice->SimpleInputEx,
-           NULL
-           );
-    goto ErrorExit;
+    goto RemoveInput;
   }
 
   //
@@ -490,23 +511,21 @@ USBKeyboardDriverBindingStart (
                                               );
   if (EFI_ERROR (Status)) {
     LOG_ERROR ("Device reset failed: %r", Status);
-    gBS->UninstallMultipleProtocolInterfaces (
-           Controller,
-           &gEfiSimpleTextInProtocolGuid,
-           &UsbKeyboardDevice->SimpleInput,
-           &gEfiSimpleTextInputExProtocolGuid,
-           &UsbKeyboardDevice->SimpleInputEx,
-           NULL
-           );
-    goto ErrorExit;
+    goto RemoveInput;
   }
 
+  LOG_INFO ("40 arm keyboard timer");
+  Status = gBS->SetTimer (UsbKeyboardDevice->TimerEvent, TimerPeriodic, KEYBOARD_TIMER_INTERVAL);
+  if (EFI_ERROR (Status)) {
+    goto RemoveInput;
+  }
   LOG_INFO ("Device reset completed successfully");
 
   //
   // Attempt to install Simple Pointer Protocol for mouse support
   // This is optional - if it fails, we still have keyboard functionality
   //
+  LOG_INFO ("41 install pointer");
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &Controller,
                   &gEfiSimplePointerProtocolGuid,
@@ -526,7 +545,7 @@ USBKeyboardDriverBindingStart (
   //
   EndpointAddr    = UsbKeyboardDevice->IntEndpointDescriptor.EndpointAddress;
   PollingInterval = UsbKeyboardDevice->IntEndpointDescriptor.Interval;
-  PacketSize      = (UINT8)(UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize);
+  PacketSize      = (UsbKeyboardDevice->IntEndpointDescriptor.MaxPacketSize & 0x7FF);
 
   if (UsbKeyboardDevice->DeviceType == DEVICE_TYPE_ASUS_ALLY) {
     //
@@ -538,7 +557,7 @@ USBKeyboardDriverBindingStart (
     LOG_INFO ("ASUS Ally: skipping async interrupt transfer (device is polled)");
     Status = EFI_SUCCESS;
   } else {
-    LOG_INFO ("Starting USB async interrupt transfer (EP:0x%02X Interval:%dms PacketSize:%d)",
+    LOG_INFO ("42 Starting USB async interrupt transfer (EP:0x%02X Interval:%dms PacketSize:%d)",
               EndpointAddr, PollingInterval, PacketSize);
 
     Status = UsbIo->UsbAsyncInterruptTransfer (
@@ -554,15 +573,15 @@ USBKeyboardDriverBindingStart (
 
   if (EFI_ERROR (Status)) {
     LOG_ERROR ("USB async interrupt transfer failed: %r", Status);
-    gBS->UninstallMultipleProtocolInterfaces (
-           Controller,
-           &gEfiSimpleTextInProtocolGuid,
-           &UsbKeyboardDevice->SimpleInput,
-           &gEfiSimpleTextInputExProtocolGuid,
-           &UsbKeyboardDevice->SimpleInputEx,
-           NULL
-           );
-    goto ErrorExit;
+    if (UsbKeyboardDevice->SimplePointerInstalled) {
+      if (EFI_ERROR (gBS->UninstallMultipleProtocolInterfaces (
+          Controller, &gEfiSimplePointerProtocolGuid, &UsbKeyboardDevice->SimplePointer, NULL))) {
+        LOG_ERROR ("Pointer still referenced, retaining context");
+        gBS->RestoreTPL (OldTpl);
+        return Status;
+      }
+    }
+    goto RemoveInput;
   }
 
   //
@@ -597,7 +616,7 @@ USBKeyboardDriverBindingStart (
     }
   }
 
-  LOG_INFO ("USB async interrupt transfer started successfully");
+  LOG_INFO ("43 input transport setup finished: %r", Status);
 
   UsbKeyboardDevice->ControllerNameTable = NULL;
   AddUnicodeString2 (
@@ -618,15 +637,27 @@ USBKeyboardDriverBindingStart (
   LOG_INFO ("Driver initialization completed successfully for controller %p", Controller);
   
   gBS->RestoreTPL (OldTpl);
+  LOG_INFO ("50 Start returning success");
   return EFI_SUCCESS;
 
   //
   // Error handler
   //
+RemoveInput:
+  if (EFI_ERROR (gBS->UninstallMultipleProtocolInterfaces (
+      Controller, &gEfiSimpleTextInProtocolGuid, &UsbKeyboardDevice->SimpleInput,
+      &gEfiSimpleTextInputExProtocolGuid, &UsbKeyboardDevice->SimpleInputEx, NULL))) {
+    LOG_ERROR ("Input still referenced, retaining context");
+    gBS->RestoreTPL (OldTpl);
+    return Status;
+  }
+
 ErrorExit:
   LOG_ERROR ("Driver initialization failed: %r", Status);
   
   if (UsbKeyboardDevice != NULL) {
+    if (UsbKeyboardDevice->RepeatTimer != NULL) { gBS->CloseEvent (UsbKeyboardDevice->RepeatTimer); }
+    if (UsbKeyboardDevice->DelayedRecoveryEvent != NULL) { gBS->CloseEvent (UsbKeyboardDevice->DelayedRecoveryEvent); }
     if (UsbKeyboardDevice->TimerEvent != NULL) {
       gBS->CloseEvent (UsbKeyboardDevice->TimerEvent);
     }
@@ -648,6 +679,9 @@ ErrorExit:
       gBS->CloseEvent (UsbKeyboardDevice->KeyboardLayoutEvent);
     }
 
+    if (UsbKeyboardDevice->UsbKeyQueue.Buffer[0]) { DestroyQueue (&UsbKeyboardDevice->UsbKeyQueue); }
+    if (UsbKeyboardDevice->EfiKeyQueue.Buffer[0]) { DestroyQueue (&UsbKeyboardDevice->EfiKeyQueue); }
+    if (UsbKeyboardDevice->EfiKeyQueueForNotify.Buffer[0]) { DestroyQueue (&UsbKeyboardDevice->EfiKeyQueueForNotify); }
     FreePool (UsbKeyboardDevice);
     UsbKeyboardDevice = NULL;
   }

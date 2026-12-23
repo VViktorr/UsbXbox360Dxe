@@ -792,21 +792,31 @@ InitUSBKeyboard (
   //
   // Load configuration from file (or use defaults)
   //
+  LOG_INFO ("30 load configuration");
   LoadConfigWithMigration(GetGlobalConfig());
 
   //
   // Initialize dynamic device list with custom devices
   //
+  LOG_INFO ("31 initialize device list");
   InitializeDeviceList(GetGlobalConfig());
 
+  LOG_INFO ("32 allocate queues");
   InitQueue (&UsbKeyboardDevice->UsbKeyQueue, sizeof (USB_KEY));
   InitQueue (&UsbKeyboardDevice->EfiKeyQueue, sizeof (EFI_KEY_DATA));
   InitQueue (&UsbKeyboardDevice->EfiKeyQueueForNotify, sizeof (EFI_KEY_DATA));
 
   //
+  if (!UsbKeyboardDevice->UsbKeyQueue.Buffer[0] ||
+      !UsbKeyboardDevice->EfiKeyQueue.Buffer[0] ||
+      !UsbKeyboardDevice->EfiKeyQueueForNotify.Buffer[0]) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
   // Use the config out of the descriptor
   // Assumed the first config is the correct one and this is not always the case
   //
+  LOG_INFO ("33 USB get configuration");
   Status = UsbGetConfiguration (
              UsbKeyboardDevice->UsbIo,
              &ConfigValue,
@@ -817,6 +827,7 @@ InitUSBKeyboard (
     //
     // Uses default configuration to configure the USB Keyboard device.
     //
+  LOG_INFO ("34 USB set configuration");
     Status = UsbSetConfiguration (
                UsbKeyboardDevice->UsbIo,
                ConfigValue,
@@ -873,13 +884,18 @@ InitUSBKeyboard (
     UsbKeyboardDevice->RepeatTimer = NULL;
   }
 
-  gBS->CreateEvent (
+  LOG_INFO ("35 create RepeatTimer");
+  Status = gBS->CreateEvent (
          EVT_TIMER | EVT_NOTIFY_SIGNAL,
          TPL_CALLBACK,
          USBKeyboardRepeatHandler,
          UsbKeyboardDevice,
          &UsbKeyboardDevice->RepeatTimer
          );
+  if (EFI_ERROR (Status)) {
+    UsbKeyboardDevice->RepeatTimer = NULL;
+    return Status;
+  }
 
   //
   // Create event for delayed recovery, which deals with device error.
@@ -889,15 +905,21 @@ InitUSBKeyboard (
     UsbKeyboardDevice->DelayedRecoveryEvent = NULL;
   }
 
-  gBS->CreateEvent (
+  LOG_INFO ("36 create DelayedRecoveryEvent");
+  Status = gBS->CreateEvent (
          EVT_TIMER | EVT_NOTIFY_SIGNAL,
          TPL_NOTIFY,
          USBKeyboardRecoveryHandler,
          UsbKeyboardDevice,
          &UsbKeyboardDevice->DelayedRecoveryEvent
          );
+  if (EFI_ERROR (Status)) {
+    UsbKeyboardDevice->DelayedRecoveryEvent = NULL;
+    return Status;
+  }
 
   //
+  LOG_INFO ("37 initialize pointer");
   // Initialize SimplePointer protocol
   //
   UsbKeyboardDevice->SimplePointer.Reset     = USBKeyboardSimplePointerReset;
@@ -1418,7 +1440,7 @@ InitQueue (
   }
 
   Queue->Buffer[0] = AllocatePool (sizeof (Queue->Buffer) / sizeof (Queue->Buffer[0]) * ItemSize);
-  ASSERT (Queue->Buffer[0] != NULL);
+  if (Queue->Buffer[0] == NULL) { return; }
 
   for (Index = 1; Index < sizeof (Queue->Buffer) / sizeof (Queue->Buffer[0]); Index++) {
     Queue->Buffer[Index] = ((UINT8 *)Queue->Buffer[Index - 1]) + ItemSize;

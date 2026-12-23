@@ -49,7 +49,7 @@
 // rEFInd_GUI issue #23 was burned on exactly this ambiguity).
 // Keep in sync with the release tag.
 //
-#define XBOX360_DRIVER_VERSION      "Patriot-X64-Debug"
+#define XBOX360_DRIVER_VERSION      "Patriot-Trace-2"
 
 //
 // Log levels
@@ -110,5 +110,8 @@ Xbox360LogSetImageHandle (
   IN EFI_HANDLE  ImageHandle
   );
 
+#if XBOX360_LOG_ENABLED
+VOID PatriotBeginTrace (EFI_HANDLE Image);
+#endif
 #endif // _XBOX360_LOG_H_
 
