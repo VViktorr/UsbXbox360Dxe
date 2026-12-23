@@ -49,7 +49,7 @@
 // rEFInd_GUI issue #23 was burned on exactly this ambiguity).
 // Keep in sync with the release tag.
 //
-#define XBOX360_DRIVER_VERSION      "Patriot-Trace-2"
+#define XBOX360_DRIVER_VERSION      "Patriot-X64-Debug Patriot-Trace-2"
 
 //
 // Log levels
