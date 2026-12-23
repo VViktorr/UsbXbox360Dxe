@@ -11,6 +11,56 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "KeyBoard.h"
 #include "AsusAllyDevice.h"
 
+// Take one read-only snapshot before binding, including interfaces already
+// claimed by firmware. Do not disconnect drivers or change USB configuration.
+STATIC
+VOID
+TraceUsbInventory (VOID)
+{
+  EFI_HANDLE                     *Handles;
+  EFI_USB_IO_PROTOCOL            *Io;
+  EFI_USB_DEVICE_DESCRIPTOR      Device;
+  EFI_USB_INTERFACE_DESCRIPTOR   Interface;
+  EFI_STATUS                     Result;
+  UINTN                          Count;
+  UINTN                          I;
+
+  Handles = NULL;
+  Count = 0;
+  Result = gBS->LocateHandleBuffer (ByProtocol, &gEfiUsbIoProtocolGuid,
+                                     NULL, &Count, &Handles);
+  LOG_INFO ("USB snapshot: %r, handles=%u", Result, (UINT32)Count);
+  if (EFI_ERROR (Result)) {
+    return;
+  }
+
+  for (I = 0; I < Count; ++I) {
+    Result = gBS->HandleProtocol (Handles[I], &gEfiUsbIoProtocolGuid, (VOID **)&Io);
+    if (!EFI_ERROR (Result)) {
+      Result = Io->UsbGetDeviceDescriptor (Io, &Device);
+    }
+    if (EFI_ERROR (Result)) {
+      LOG_WARN ("USB[%u] descriptor: %r", (UINT32)I, Result);
+      continue;
+    }
+    if (Device.IdVendor != 0x2DC8) {
+      continue;
+    }
+    LOG_INFO ("8BitDo handle=%p VID=%04x PID=%04x", Handles[I],
+              (UINT32)Device.IdVendor, (UINT32)Device.IdProduct);
+    Result = Io->UsbGetInterfaceDescriptor (Io, &Interface);
+    if (EFI_ERROR (Result)) {
+      LOG_WARN ("Interface descriptor: %r", Result);
+    } else {
+      LOG_INFO ("Interface=%u class=%02x subclass=%02x protocol=%02x endpoints=%u",
+                (UINT32)Interface.InterfaceNumber, (UINT32)Interface.InterfaceClass,
+                (UINT32)Interface.InterfaceSubClass, (UINT32)Interface.InterfaceProtocol,
+                (UINT32)Interface.NumEndpoints);
+    }
+  }
+  gBS->FreePool (Handles);
+}
+
 //
 // USB Keyboard Driver Global Variables
 //
@@ -49,6 +99,7 @@ USBKeyboardDriverBindingEntryPoint (
 
   LOG_INFO ("Xbox360 Driver Entry Point called");
 
+  TraceUsbInventory ();
   Status = EfiLibInstallDriverBindingComponentName2 (
              ImageHandle,
              SystemTable,
@@ -66,7 +117,7 @@ USBKeyboardDriverBindingEntryPoint (
 
   ASSERT_EFI_ERROR (Status);
 
-  return EFI_SUCCESS;
+  return Status;
 }
 
 /**
@@ -103,10 +154,13 @@ USBKeyboardDriverBindingSupported (
                   EFI_OPEN_PROTOCOL_BY_DRIVER
                   );
   if (EFI_ERROR (Status)) {
-    // This is normal - not all controllers are USB devices
+    if (Status != EFI_UNSUPPORTED) {
+      LOG_WARN ("Supported USB open handle=%p: %r", Controller, Status);
+    }
     return Status;
   }
 
+  LOG_INFO ("Supported USB opened handle=%p", Controller);
   // We have a USB device, check if it's an Xbox 360 controller
   // (IsUSBKeyboard will log the device VID/PID)
   //

@@ -1,11 +1,15 @@
 name: Build UEFI Driver
 
 on:
+  workflow_dispatch:
   push:
     branches: [ master, dev ]
     tags: [ 'v*' ]
   pull_request:
     branches: [ master, dev ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -66,6 +70,9 @@ jobs:
         cp edk2/Build/MdeModule/RELEASE_GCC5/X64/UsbXbox360Dxe.efi output/
         cp config.ini.example output/
         cp README.md output/
+        set -o pipefail
+        python3 verify_efi.py output/UsbXbox360Dxe.efi | tee output/layout.txt
+        (cd output && sha256sum UsbXbox360Dxe.efi > SHA256SUMS)
         
     - name: Upload artifact
       uses: actions/upload-artifact@v4
@@ -73,16 +80,3 @@ jobs:
         name: UsbXbox360Dxe-${{ github.sha }}
         path: output/*
         
-    - name: Create Release
-      if: startsWith(github.ref, 'refs/tags/v')
-      uses: softprops/action-gh-release@v1
-      with:
-        files: |
-          output/UsbXbox360Dxe.efi
-          output/config.ini.example
-          output/README.md
-        generate_release_notes: true
-        draft: false
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-

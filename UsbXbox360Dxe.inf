@@ -93,3 +93,6 @@
 
 [UserExtensions.TianoCore."ExtraFiles"]
   UsbXbox360DxeExtra.uni
+
+[BuildOptions]
+  GCC:*_GCC5_X64_DLINK_FLAGS = -z common-page-size=0x1000
