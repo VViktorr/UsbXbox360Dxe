@@ -29,6 +29,9 @@ jobs:
         apt-get update
         apt-get install -y build-essential uuid-dev iasl git nasm python3
         
+    - name: Test EFI layout checks
+      run: python3 test_layout.py
+
     - name: Clone EDK2
       run: |
         git clone --depth 1 --branch edk2-stable202411 https://github.com/tianocore/edk2.git
