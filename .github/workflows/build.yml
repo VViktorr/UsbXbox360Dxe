@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [RELEASE, DEBUG]
+        profile: [RELEASE, DEBUG, PROBE]
     env:
       PROFILE: ${{ matrix.profile }}
     runs-on: ubuntu-latest
@@ -57,6 +57,9 @@ jobs:
     - name: Copy driver source to EDK2
       run: |
         mkdir -p edk2/MdeModulePkg/Bus/Usb/UsbXbox360Dxe
+        if [ "$PROFILE" = PROBE ]; then
+          sed -i '1i#define PATRIOT_PROBE 1' EfiKey.c Xbox360Log.c
+        fi
         cp *.c *.h *.inf *.uni edk2/MdeModulePkg/Bus/Usb/UsbXbox360Dxe/
         
     - name: Add driver to build configuration
@@ -71,20 +74,26 @@ jobs:
         export WORKSPACE=$PWD
         export PACKAGES_PATH=$WORKSPACE
         source edksetup.sh
-        build -a X64 -t GCC5 -b "$PROFILE" -p MdeModulePkg/MdeModulePkg.dsc -m MdeModulePkg/Bus/Usb/UsbXbox360Dxe/UsbXbox360Dxe.inf
+        TARGET="$PROFILE"
+        if [ "$PROFILE" = PROBE ]; then TARGET=DEBUG; fi
+        build -a X64 -t GCC5 -b "$TARGET" -p MdeModulePkg/MdeModulePkg.dsc -m MdeModulePkg/Bus/Usb/UsbXbox360Dxe/UsbXbox360Dxe.inf
         
     - name: Prepare artifact
       run: |
         mkdir -p output
-        cp edk2/Build/MdeModule/${PROFILE}_GCC5/X64/UsbXbox360Dxe.efi output/
+        TARGET="$PROFILE"
+        if [ "$PROFILE" = PROBE ]; then TARGET=DEBUG; fi
+        cp edk2/Build/MdeModule/${TARGET}_GCC5/X64/UsbXbox360Dxe.efi output/
         cp config.ini.example output/
         cp README.md DIAGNOSTICS.md LICENSE output/
         echo "$PROFILE $GITHUB_SHA" > output/build.txt
         python3 - "$PROFILE" <<'PYTHON'
         import pathlib, sys
         data = pathlib.Path("output/UsbXbox360Dxe.efi").read_bytes()
+        if (b"Patriot-4.9 PROBE" in data) != (sys.argv[1] == "PROBE"):
+            raise SystemExit("Incorrect probe profile")
         for marker in (b"USB snapshot:", b"Patriot-X64-Debug"):
-            if (marker in data) != (sys.argv[1] == "DEBUG"):
+            if (marker in data) != (sys.argv[1] != "RELEASE"):
                 raise SystemExit(f"Wrong logging profile: {marker}")
         PYTHON
         set -o pipefail

@@ -49,7 +49,11 @@
 // rEFInd_GUI issue #23 was burned on exactly this ambiguity).
 // Keep in sync with the release tag.
 //
-#define XBOX360_DRIVER_VERSION      "Patriot-X64-Debug Patriot-4.8"
+#ifdef PATRIOT_PROBE
+#define XBOX360_DRIVER_VERSION "Patriot-X64-Debug Patriot-4.9 PROBE"
+#else
+#define XBOX360_DRIVER_VERSION "Patriot-X64-Debug Patriot-4.9 DEBUG"
+#endif
 
 //
 // Log levels

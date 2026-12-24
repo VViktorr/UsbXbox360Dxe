@@ -24,68 +24,12 @@ PatriotXInput (EFI_USB_IO_PROTOCOL *Io)
       EFI_ERROR (Io->UsbGetInterfaceDescriptor (Io, &I))) {
     return FALSE;
   }
-  LOG_INFO ("Patriot48 candidate %u %02x/%02x/%02x", I.InterfaceNumber,
+  LOG_INFO ("Patriot49 candidate %u %02x/%02x/%02x", I.InterfaceNumber,
             I.InterfaceClass, I.InterfaceSubClass, I.InterfaceProtocol);
   return I.InterfaceNumber == 0 && I.InterfaceClass == 0xFF &&
          I.InterfaceSubClass == 0x5D && I.InterfaceProtocol == 1;
 }
 
-#if XBOX360_LOG_ENABLED
-// Take one read-only snapshot before binding, including interfaces already
-// claimed by firmware. Do not disconnect drivers or change USB configuration.
-STATIC
-VOID
-TraceUsbInventory (VOID)
-{
-  EFI_HANDLE                     *Handles;
-  EFI_USB_IO_PROTOCOL            *Io;
-  EFI_USB_DEVICE_DESCRIPTOR      Device;
-  EFI_USB_INTERFACE_DESCRIPTOR   Interface;
-  EFI_STATUS                     Result;
-  UINTN                          Count;
-  UINTN                          I;
-
-  Handles = NULL;
-  Count = 0;
-  Result = gBS->LocateHandleBuffer (ByProtocol, &gEfiUsbIoProtocolGuid,
-                                     NULL, &Count, &Handles);
-  LOG_INFO ("USB snapshot: %r, handles=%u", Result, (UINT32)Count);
-  if (EFI_ERROR (Result)) {
-    return;
-  }
-
-  for (I = 0; I < Count; ++I) {
-    LOG_INFO ("05 probe index=%u handle=%p", (UINT32)I, Handles[I]);
-    Result = gBS->HandleProtocol (Handles[I], &gEfiUsbIoProtocolGuid, (VOID **)&Io);
-    if (!EFI_ERROR (Result)) {
-      Result = Io->UsbGetDeviceDescriptor (Io, &Device);
-    }
-    if (EFI_ERROR (Result)) {
-      LOG_WARN ("USB[%u] descriptor: %r", (UINT32)I, Result);
-      continue;
-    }
-    if (Device.IdVendor != 0x2DC8) {
-      continue;
-    }
-    LOG_INFO ("8BitDo handle=%p VID=%04x PID=%04x", Handles[I],
-              (UINT32)Device.IdVendor, (UINT32)Device.IdProduct);
-    Result = Io->UsbGetInterfaceDescriptor (Io, &Interface);
-    if (EFI_ERROR (Result)) {
-      LOG_WARN ("Interface descriptor: %r", Result);
-    } else {
-      LOG_INFO ("Interface=%u class=%02x subclass=%02x protocol=%02x endpoints=%u",
-                (UINT32)Interface.InterfaceNumber, (UINT32)Interface.InterfaceClass,
-                (UINT32)Interface.InterfaceSubClass, (UINT32)Interface.InterfaceProtocol,
-                (UINT32)Interface.NumEndpoints);
-    }
-  }
-  gBS->FreePool (Handles);
-}
-
-//
-#endif
-
-//
 // USB Keyboard Driver Global Variables
 //
 EFI_DRIVER_BINDING_PROTOCOL  gUsbKeyboardDriverBinding = {
@@ -99,66 +43,63 @@ EFI_DRIVER_BINDING_PROTOCOL  gUsbKeyboardDriverBinding = {
 
 
 STATIC EFI_HANDLE mBound;
-STATIC EFI_EVENT mWatch;
+STATIC EFI_EVENT mNotice;
+STATIC VOID *mRegistration;
 
+// Drain only the firmware protocol notification queue. Never reconnect an
+// already running USB bus. Firmware/rEFInd performs normal driver binding.
 STATIC VOID EFIAPI
-WatchReceiver (EFI_EVENT Event, VOID *Context)
+ReceiverNotice (EFI_EVENT Event, VOID *Context)
 {
-  STATIC UINT32 Tick, Last = 99;
-  STATIC EFI_HANDLE Tried;
-  EFI_HANDLE *List = NULL, Pad = NULL, Drivers[2];
+  EFI_STATUS S;
+  EFI_HANDLE H;
   EFI_USB_IO_PROTOCOL *Io;
   EFI_USB_DEVICE_DESCRIPTOR D;
   EFI_USB_INTERFACE_DESCRIPTOR I;
-  UINTN N = 0, J;
-  UINT32 State = 0;
-  EFI_STATUS S;
+  UINTN Size;
+  UINT32 Count = 0;
 
-  ++Tick;
-  S = gBS->LocateHandleBuffer (ByProtocol, &gEfiUsbIoProtocolGuid, NULL, &N, &List);
-  if (!EFI_ERROR (S)) {
-    for (J = 0; J < N; ++J) {
-      if (EFI_ERROR (gBS->HandleProtocol (List[J], &gEfiUsbIoProtocolGuid, (VOID **)&Io)) ||
-          EFI_ERROR (Io->UsbGetDeviceDescriptor (Io, &D)) || D.IdVendor != 0x2DC8) continue;
-      if (D.IdProduct == 0x6013) State |= 1;
-      if (D.IdProduct != 0x310B) continue;
-      State |= 2;
-      if (!EFI_ERROR (Io->UsbGetInterfaceDescriptor (Io, &I)) &&
-          I.InterfaceNumber == 0 && I.InterfaceClass == 0xff &&
-          I.InterfaceSubClass == 0x5d && I.InterfaceProtocol == 1) {
-        State |= 4;
-        Pad = List[J];
-      }
+  LOG_INFO ("07 USB snapshot: notification queue begin");
+  for (;;) {
+    Size = sizeof (H);
+    S = gBS->LocateHandle (ByRegisterNotify, NULL, mRegistration, &Size, &H);
+    if (EFI_ERROR (S)) break;
+    ++Count;
+    S = gBS->HandleProtocol (H, &gEfiUsbIoProtocolGuid, (VOID **)&Io);
+    if (EFI_ERROR (S)) {
+      LOG_WARN ("08 USB I/O %p failed %r", H, S);
+      continue;
     }
-    gBS->FreePool (List);
+    S = Io->UsbGetDeviceDescriptor (Io, &D);
+    if (EFI_ERROR (S) || D.IdVendor != 0x2dc8 ||
+        (D.IdProduct != 0x6013 && D.IdProduct != 0x310b)) continue;
+    LOG_INFO ("08 2DC8:%04x handle=%p before interface", (UINT32)D.IdProduct, H);
+    S = Io->UsbGetInterfaceDescriptor (Io, &I);
+    if (!EFI_ERROR (S)) {
+      LOG_INFO ("09 IF=%u %02x/%02x/%02x endpoints=%u", I.InterfaceNumber,
+                I.InterfaceClass, I.InterfaceSubClass, I.InterfaceProtocol, I.NumEndpoints);
+    } else {
+      LOG_WARN ("09 interface failed %r", S);
+    }
   }
-  if (Last != State || Tick == 120) {
-    LOG_INFO ("07 tick=%u scan=%r 6013=%u 310B=%u XInput=%p bound=%p",
-              Tick, S, State & 1, (State >> 1) & 1, Pad, mBound);
-    Last = State;
-  }
-  if (Pad == NULL) Tried = NULL;
-  if (Pad != NULL && !mBound && Pad != Tried) {
-    Tried = Pad;
-    Drivers[0] = gUsbKeyboardDriverBinding.DriverBindingHandle;
-    Drivers[1] = NULL;
-    LOG_INFO ("08 connect 310B %p", Pad);
-    S = gBS->ConnectController (Pad, Drivers, NULL, FALSE);
-    LOG_INFO ("09 connect result=%r bound=%p", S, mBound);
-  }
-  if (Tick >= 120) gBS->SetTimer (Event, TimerCancel, 0);
+  LOG_INFO ("09 queue end count=%u status=%r (Not Found is normal)", Count, S);
 }
 
-STATIC VOID
-ArmWatch (VOID)
+STATIC EFI_STATUS
+ArmNotice (VOID)
 {
   EFI_STATUS S;
-  S = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, WatchReceiver, NULL, &mWatch);
-  if (!EFI_ERROR (S)) {
-    S = gBS->SetTimer (mWatch, TimerPeriodic, 5000000);
-    if (EFI_ERROR (S)) gBS->CloseEvent (mWatch);
+  LOG_INFO ("04 create USB notification event");
+  S = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ReceiverNotice, NULL, &mNotice);
+  if (EFI_ERROR (S)) return S;
+  LOG_INFO ("05 RegisterProtocolNotify begin");
+  S = gBS->RegisterProtocolNotify (&gEfiUsbIoProtocolGuid, mNotice, &mRegistration);
+  if (EFI_ERROR (S)) {
+    gBS->CloseEvent (mNotice);
+    return S;
   }
-  LOG_INFO ("06 receiver watch 500ms x120: %r", S);
+  LOG_INFO ("06 registered, signal existing USB handles");
+  return gBS->SignalEvent (mNotice);
 }
 
 STATIC VOID EFIAPI
@@ -194,7 +135,9 @@ PatriotPoll (EFI_EVENT Event, VOID *Context)
                 Len ? B[0] : 0, Len > 1 ? B[1] : 0);
     }
   }
+  if (K->PollCount == 1) LOG_INFO ("59 before keyboard dispatch");
   USBKeyboardTimerHandler (Event, Context);
+  if (K->PollCount == 1) LOG_INFO ("61 keyboard dispatch returned");
   if (K->HardErrors >= 5) {
     LOG_ERROR ("57 polling stopped after five errors");
   } else if (EFI_ERROR (gBS->SetTimer (Event, TimerRelative, 200000))) {
@@ -228,8 +171,15 @@ USBKeyboardDriverBindingEntryPoint (
 
 #if XBOX360_LOG_ENABLED
   PatriotBeginTrace (ImageHandle);
-  LOG_INFO ("02 register binding begin");
 #endif
+  Status = ArmNotice ();
+  LOG_INFO ("12 notification setup %r", Status);
+#ifdef PATRIOT_PROBE
+  // No driver binding protocol, input protocol, timer or endpoint transfers.
+  LOG_INFO ("13 PROBE return, no binding or polling");
+  return Status;
+#else
+  LOG_INFO ("14 register binding begin");
   Status = EfiLibInstallDriverBindingComponentName2 (
              ImageHandle,
              SystemTable,
@@ -239,22 +189,12 @@ USBKeyboardDriverBindingEntryPoint (
              &gUsbKeyboardComponentName2
              );
   
-  if (EFI_ERROR (Status)) {
-    LOG_ERROR ("Failed to install driver binding: %r", Status);
-  } else {
-
-#if XBOX360_LOG_ENABLED
-    LOG_INFO ("03 binding registered, no log timer");
-    Xbox360LogSetImageHandle (ImageHandle);
-    LOG_INFO ("Driver binding installed successfully");
-    LOG_INFO ("05 USB snapshot begin");
-    TraceUsbInventory ();
-    LOG_INFO ("06 snapshot finished");
-#endif
-    ArmWatch ();
+  LOG_INFO ("15 binding result %r", Status);
+  if (EFI_ERROR (Status) && mRegistration != NULL) {
+    gBS->CloseEvent (mNotice);
   }
-
   return Status;
+#endif
 }
 
 /**
