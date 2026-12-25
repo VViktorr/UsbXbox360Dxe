@@ -33,12 +33,11 @@
 // (MDEPKG_NDEBUG is defined for RELEASE targets in UsbXbox360Dxe.inf
 // [BuildOptions]).
 //
-#ifndef XBOX360_LOG_ENABLED
-  #ifdef MDEPKG_NDEBUG
-    #define XBOX360_LOG_ENABLED   0
-  #else
-    #define XBOX360_LOG_ENABLED   1
-  #endif
+#include "PatriotProfile.h"
+#ifdef PATRIOT_MINIMAL
+#define XBOX360_LOG_ENABLED 0
+#else
+#define XBOX360_LOG_ENABLED 1
 #endif
 #define XBOX360_LOG_MAX_SIZE        (1024 * 1024)  // 1 MB per log file
 #define XBOX360_LOG_MAX_FILES       5              // Keep only last 5 log files
@@ -49,13 +48,11 @@
 // rEFInd_GUI issue #23 was burned on exactly this ambiguity).
 // Keep in sync with the release tag.
 //
-#ifdef PATRIOT_PROBE
-#define XBOX360_DRIVER_VERSION "Patriot-X64-Debug Patriot-4.9 PROBE"
+#ifdef PATRIOT_DIRECT
+#define XBOX360_DRIVER_VERSION "Patriot-5.0 DIRECT"
 #else
-#define XBOX360_DRIVER_VERSION "Patriot-X64-Debug Patriot-4.9 DEBUG"
+#define XBOX360_DRIVER_VERSION "Patriot-5.0 DETECT"
 #endif
-
-//
 // Log levels
 //
 #define LOG_LEVEL_INFO    0

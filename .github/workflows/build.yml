@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [RELEASE, DEBUG, PROBE]
+        profile: [MINIMAL, DETECT, DIRECT]
     env:
       PROFILE: ${{ matrix.profile }}
     runs-on: ubuntu-latest
@@ -57,9 +57,7 @@ jobs:
     - name: Copy driver source to EDK2
       run: |
         mkdir -p edk2/MdeModulePkg/Bus/Usb/UsbXbox360Dxe
-        if [ "$PROFILE" = PROBE ]; then
-          sed -i '1i#define PATRIOT_PROBE 1' EfiKey.c Xbox360Log.c
-        fi
+        printf '#define PATRIOT_%s 1\n' "$PROFILE" > PatriotProfile.h
         cp *.c *.h *.inf *.uni edk2/MdeModulePkg/Bus/Usb/UsbXbox360Dxe/
         
     - name: Add driver to build configuration
@@ -74,15 +72,13 @@ jobs:
         export WORKSPACE=$PWD
         export PACKAGES_PATH=$WORKSPACE
         source edksetup.sh
-        TARGET="$PROFILE"
-        if [ "$PROFILE" = PROBE ]; then TARGET=DEBUG; fi
+        TARGET=RELEASE
         build -a X64 -t GCC5 -b "$TARGET" -p MdeModulePkg/MdeModulePkg.dsc -m MdeModulePkg/Bus/Usb/UsbXbox360Dxe/UsbXbox360Dxe.inf
         
     - name: Prepare artifact
       run: |
         mkdir -p output
-        TARGET="$PROFILE"
-        if [ "$PROFILE" = PROBE ]; then TARGET=DEBUG; fi
+        TARGET=RELEASE
         cp edk2/Build/MdeModule/${TARGET}_GCC5/X64/UsbXbox360Dxe.efi output/
         cp config.ini.example output/
         cp README.md DIAGNOSTICS.md LICENSE output/
@@ -90,11 +86,9 @@ jobs:
         python3 - "$PROFILE" <<'PYTHON'
         import pathlib, sys
         data = pathlib.Path("output/UsbXbox360Dxe.efi").read_bytes()
-        if (b"Patriot-4.9 PROBE" in data) != (sys.argv[1] == "PROBE"):
-            raise SystemExit("Incorrect probe profile")
-        for marker in (b"USB snapshot:", b"Patriot-X64-Debug"):
-            if (marker in data) != (sys.argv[1] != "RELEASE"):
-                raise SystemExit(f"Wrong logging profile: {marker}")
+        for name in ("DETECT", "DIRECT"):
+            if (("Patriot-5.0 " + name).encode() in data) != (sys.argv[1] == name):
+                raise SystemExit("Incorrect profile")
         PYTHON
         set -o pipefail
         python3 verify_efi.py output/UsbXbox360Dxe.efi | tee output/layout.txt
